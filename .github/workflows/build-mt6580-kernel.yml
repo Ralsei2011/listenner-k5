@@ -39,6 +39,11 @@ jobs:
     timeout-minutes: 340           # GH 单 job 上限 6h，留余量
     permissions:
       contents: write              # 允许把编译日志回传到 _ci-logs 分支
+    # 连续 push 会触发多个 run，它们同时往 _ci-logs 推会互相顶掉。
+    # 串行化：同一分支只保留最新一个，旧的直接取消。
+    concurrency:
+      group: build-mt6580-${{ github.ref }}
+      cancel-in-progress: true
 
     steps:
       - name: 1. 腾出磁盘空间（/ 只有 14G）
@@ -286,7 +291,21 @@ jobs:
           mv ci-build.log _ci/build.log
           git add -f _ci/build.log
           git commit -m "ci: build log ${GITHUB_SHA::7}" || echo "日志无变化"
-          git push -f "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" _ci-logs
+          # push 可能因并发 run 抢同一个分支而被拒，重试前先重新对齐远端
+          # 注意不能用 `git push | tail`：管道退出码是 tail 的，会把失败当成功
+          for i in 1 2 3 4; do
+            if git push -f "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" _ci-logs > /tmp/push.log 2>&1; then
+              tail -3 /tmp/push.log
+              echo "日志已回传"
+              break
+            fi
+            echo "push 第 $i 次失败："
+            tail -3 /tmp/push.log
+            sleep $((i * 4))
+            git fetch origin _ci-logs --depth=1 || true
+            git reset --soft FETCH_HEAD || true
+            git commit -m "ci: build log ${GITHUB_SHA::7}" || true
+          done
 
       - name: 12. 上传产物
         if: always()
