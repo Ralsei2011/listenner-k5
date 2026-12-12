@@ -134,7 +134,10 @@ jobs:
           cd "$WORK/kernel"
           export ARCH=arm CROSS_COMPILE="$CROSS"
           # 本阶段只出 zImage：DTB 需要 K5 自己的 pin/GPIO 配置，见 docs 里的后续步骤
-          make O=out -j"$(nproc --ignore=1)" KCFLAGS="-Wno-error" \
+          # -fcommon：老内核的 dtc 在 GCC 10+ 下会报 yylloc 重复定义（宿主工具也要加）
+          make O=out -j"$(nproc --ignore=1)" \
+            KCFLAGS="-Wno-error -fcommon" \
+            HOSTCFLAGS="-fcommon -Wno-error" \
             zImage > build.log 2>&1 || {
               echo "编译失败，末尾 80 行："
               tail -n 80 build.log
