@@ -60,8 +60,10 @@ def patch_defconfig(path: Path, panel: str, project: str = "k5_bsp"):
 
     # 面板
     text = _set_key(text, "CONFIG_CUSTOM_KERNEL_LCM", panel, quoted=True)
-    text = _set_key(text, "CONFIG_LCM_WIDTH", str(WIDTH))
-    text = _set_key(text, "CONFIG_LCM_HEIGHT", str(HEIGHT))
+    # LCM_WIDTH / HEIGHT 在 Kconfig 里是 string 类型，必须带引号；
+    # 写成裸数字会让 kconfig 解析失败并回落到 default（曾实测变成 1080x1920）。
+    text = _set_key(text, "CONFIG_LCM_WIDTH", str(WIDTH), quoted=True)
+    text = _set_key(text, "CONFIG_LCM_HEIGHT", str(HEIGHT), quoted=True)
 
     # dtb 内置到 zImage 尾部，且不做 dtbo overlay。
     # K5 分区表里没有 dtbo 分区，overlay 模式无法加载。

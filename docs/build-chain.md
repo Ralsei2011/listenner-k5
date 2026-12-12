@@ -15,14 +15,14 @@
 
 ```
 clone 内核 (shallow, alps-9.0)
-  → scripts/apply_overlay.py          注入面板驱动 + 改 defconfig + 补 lcm_driver_list + 移走 .dws
+  → scripts/apply_overlay.py          注入面板驱动 + 板级 dts + 改 defconfig + 补 lcm_driver_list + 移走 .dws
   → scripts/fix_dct_py3.py            把 MTK tools/dct 从 py2 改成 py3
   → make O=out k80_bsp_defconfig
-  → scripts/config 关 MODULE_SIG / APPENDED_DTB / DTBO
-  → make zImage                        产物 zImage
+  → scripts/config 关 MODULE_SIG / 开 APPENDED_DTB / 强制关 DTBO
+  → make zImage-dtb                    产物 zImage-dtb（内核 + K5 设备树）
 ```
 
-## 已经踩平的四个坑
+## 已经踩平的七个坑
 
 1. **`CROSS_COMPILE` 不能是相对路径**
    runner 上 `/mnt` 不一定可写，工作目录会回退到 `$RUNNER_TEMP`。相对路径写进
@@ -42,26 +42,81 @@ clone 内核 (shallow, alps-9.0)
    `drvgen.mk` 里 `DRVGEN_FILE_LIST` 是否为空取决于 `.dws` 是否存在，
    所以 `apply_overlay.py` 把 `dws/mt6580/k80_bsp.dws` 改名即可整体跳过 drvgen。
 
+5. **板级 dts 里引用了 DrvGen 生成物**
+   `k80hd_bsp_fwv_512m.dts` 末尾有 `#include <k80hd_bsp_fwv_512m/cust.dtsi>`，
+   那个文件是构建期产物、仓库里不存在，直接引用会让 dtc `file not found`。
+   K5 的外设引脚在板级 dts 的各 `&pio` 节点里显式定义，因此直接去掉该引用。
+
+6. **`CONFIG_MTK_DTBO_FEATURE=y` 会把板级 dts 编成 overlay 碎片**
+   这棵树的 dts 模板都是这个结构：
+
+   ```c
+   #ifdef CONFIG_MTK_DTBO_FEATURE
+   /plugin/;
+   #include "mt6580-pinfunc.h"
+   #else
+   #include "mt6580.dts"
+   #endif
+   ```
+
+   DTBO 开着时走 `/plugin/` 分支，生成的 dtb **不含 SoC 描述**，拼进 zImage 等于
+   没有设备树，内核按 ATAGS 模式启动物理内存布局全错。
+   而 K5 分区表里根本没有 dtbo 分区，overlay 也无处可放。
+    → 流水线在 `scripts/config` 阶段强制关掉，并在 `olddefconfig` 后**复查一次**，
+   仍为 `y` 就 `exit 1`。
+
+7. **`CONFIG_LCM_WIDTH` / `HEIGHT` 是 string 类型，写成裸数字会静默回落到 default**
+   defconfig 里原来是 `CONFIG_LCM_WIDTH="540"`（带引号）。如果替换时写成
+   `CONFIG_LCM_WIDTH=480`，kconfig 解析失败但不报错，`olddefconfig` 会套用 default，
+   实测变成了 **1080x1920**（k80 系列的默认值）。脚本已修正为带引号写入，
+   流水线另外加了一道硬校验：不是 `"480"` / `"640"` 就直接失败。
+
+## 板级 dts 的取数来源
+
+`kernel/dts/k5_bsp.dts` 以 `k80hd_bsp_fwv_512m.dts` 为底（512M 配置、引脚天然接近），
+差异项全部来自实机实测，详见 `docs/gpio_map.md`。最关键的三组：
+
+| 项 | 依据 |
+|---|---|
+| DRAM 512MB @0x80000000 | `MemTotal 472552 kB`；`mt6580.dts` 的 `memory` 节点正好 `<0 0x80000000 0 0x20000000>` |
+| fb_base 0x9D800000 / vram 4MB | 原模板的 0x9E800000 **落在 modem 保留区内**（实测 md_rom=0x9E000000、md_smem=0x9F600000），必须下移 |
+| LCM / touch / DISP 引脚 | GPIO68=DSI_TE、70=LCM_RST、66=DISP_PWM、5=EINT5、2=RST，与参考板完全一致 |
+
+`fb_base` 是**推导值而非实测值**（`/proc/iomem`、`/proc/cmdline` 被 SELinux 挡，
+`dmesg` 环形缓冲区已把开机日志冲掉，LK 里也没有该常量）。若真机点亮后花屏或
+内存错乱，优先怀疑它，备选 0x9C000000。
+
+## 验证方式
+
+流水线第 9 步会把产物信息和完整性校验写进 `build.log` 回传到 `_ci-logs` 分支：
+
+- `k5_bsp.dtb` 必须 > 12 KB —— 完整设备树（含 `mt6580.dts`）的体积特征，
+  overlay 碎片通常只有 2–5 KB；
+- `zImage-dtb` 尾部必须能找到 FDT magic `D00DFEED`，且 `文件尾 - magic偏移 == dtb总长`；
+- 校验串打印 `RESULT: PASS` 才继续，否则直接失败。
+
 ## 当前阶段的边界（重要）
 
-这条链现在只产出 **`zImage`**，不产出 dtb，原因是：
+现在产出 **`zImage-dtb`**（内核 + 完整 K5 设备树），但**还没有在真机上验证过能否启动**。
 
-- DTB 依赖 `arch/arm/boot/dts/<project>/cust.dtsi`，那是 **板级 GPIO / EINT / I2C / KPD 表**，
-  由 DrvGen 从 `.dws` 生成；
-- k80 的 `.dws` 是二进制旧格式，Linux 下跑不了；
-- 更关键的是，**k80 的引脚配置对 K5 没有意义**，K5 的 GPIO 表得单独取。
+未验证的风险点，按可能性排序：
 
-所以 dtb 这一步属于 K5 板级适配，正确的做法是：
-
-1. 从 K5 自己的固件里取 GPIO/EINT 配置（LK 里的 `GPIO_` 字符串表 + 3.10 内核的 `cust_gpio_boot.h` 表）；
-2. 手写一份 `arch/arm/boot/dts/k5/cust.dtsi`（DTS 语法，不用 DrvGen）；
-3. 再写 `mt6580_k5.dts` 引用它，然后 `make dtbs`，产出可启动的 `zImage-dtb`。
+1. **preloader / LK 与 4.9 内核的兼容性** —— K5 的 preloader 和 LK 都是 3.10 时代产物。
+   DRAM 初始化、锁、`bootopt` 参数都是按 3.10 准备的。4.9 内核对 DRAM 布局的假设
+   可能与 3.10 不同（尤其 `memory` 与 `reserved-memory` 的地址）。
+2. **fb_base 推导是否正确**（见上）。
+3. **ATAGS → DT 的转换是否无损** —— `CONFIG_ARM_ATAG_DTB_COMPAT` 负责把老 LK 传的
+   atags（mem tag、cmdline tag）并进 dtb。如果 LK 传的 mem tag 与 dtb 的 memory 节点
+   冲突，可能出现"内核认为内存只有一半"之类的问题。
+4. **显示链的时钟与 PLL** —— LCM 驱动里 PLL 时钟是我按 480×640@60 推的
+   （见 `docs/panel_st7701s_wvga_boeips24.md`），没有原厂值的直接证据。
 
 ## 下一步的待办
 
 | 优先级 | 事项 | 说明 |
 |---|---|---|
-| 1 | K5 的 `cust.dtsi`（GPIO/EINT/I2C/触控中断） | 没有它 DTB 起不来，屏和触摸都不会动 |
-| 2 | AW87xxx 功放驱动 | 否则扬声器无声 |
-| 3 | donor vendor 层（8.1/9 Treble 的 MT6580 设备） | GSI 需要 `/vendor` 的 HAL，这部分必须借用别人的 |
-| 4 | 分区表改造（从 userdata 切出 vendor） | 改 scatter + preloader，属于刷机高风险步骤 |
+| 1 | **刷入验证** | boot.img 只有 kernel 段，风险相对可控；但必须有回滚手段（原厂 boot.img 在备份里） |
+| 2 | 若启动失败：抓 UART 日志 | K5 的 UART1 在 GPIO77/78，接串口能看到 LK/preloader/kernel 的完整输出，是唯一可靠的调试通道 |
+| 3 | AW87xxx 功放驱动 | 否则扬声器无声 |
+| 4 | donor vendor 层（8.1/9 Treble 的 MT6580 设备） | GSI 需要 `/vendor` 的 HAL，这部分必须借用别人的 |
+| 5 | 分区表改造（从 userdata 切出 vendor） | 改 scatter + preloader，属于刷机高风险步骤 |

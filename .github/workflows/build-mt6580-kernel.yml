@@ -153,6 +153,20 @@ jobs:
             exit 1
           fi
 
+          # LCM 尺寸是 string 类型，写错格式会静默回落到 default（曾变成 1080x1920）
+          if ! grep -q '^CONFIG_LCM_WIDTH="480"' out/.config || \
+             ! grep -q '^CONFIG_LCM_HEIGHT="640"' out/.config; then
+            echo "::error::LCM 尺寸未生效，期望 480x640，实际："
+            grep -E 'CONFIG_LCM_(WIDTH|HEIGHT)' out/.config || true
+            exit 1
+          fi
+          if ! grep -q '^CONFIG_CUSTOM_KERNEL_LCM="st7701s_wvga_boeips24"' out/.config; then
+            echo "::error::CONFIG_CUSTOM_KERNEL_LCM 未指向 K5 面板"
+            grep -E 'CONFIG_CUSTOM_KERNEL_LCM' out/.config || true
+            exit 1
+          fi
+          echo "[ci] 配置校验通过：DTBO=off, LCM 480x640, 面板=st7701s_wvga_boeips24"
+
       - name: 9. 编译 zImage-dtb（内核 + K5 设备树）
         run: |
           set -o pipefail
