@@ -23,10 +23,13 @@
 
 ```
 .github/workflows/build-mt6580-kernel.yml   内核交叉编译流水线（arm/arm64 可切换）
-scripts/                                     镜像解包/改造脚本（占位）
+.github/workflows/hw-fingerprint.yml        阶段 0：硬件指纹扫描（挖 LCM / 触控 / 功放型号）
+scripts/hw_fingerprint.py                   指纹脚本本体，可本地直接跑
 ```
 
 ## 流水线用法
+
+### 1) build-mt6580-kernel
 
 Actions → `build-mt6580-kernel` → Run workflow，填：
 
