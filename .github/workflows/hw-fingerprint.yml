@@ -1,0 +1,61 @@
+name: hw-fingerprint
+
+# 阶段 0：硬件指纹扫描
+# 用法：Actions -> hw-fingerprint -> Run workflow，填一个含 boot.img / system.img 的
+# 压缩包直链（GitHub Release 资产、SourceForge 直链都可以）。
+# 跑完在 Artifacts 里拿 hw-report.txt，用来比对 donor ROM 与本机硬件差异。
+on:
+  workflow_dispatch:
+    inputs:
+      firmware_url:
+        description: "固件压缩包直链（zip/7z 内含 boot.img、system.img）"
+        required: true
+      workdir_hint:
+        description: "固件所在子目录（留空则自动探测）"
+        required: false
+        default: ""
+
+jobs:
+  scan:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 下载固件包
+        run: |
+          set -e
+          mkdir -p fw && cd fw
+          curl -fL --retry 3 --retry-delay 2 -o fw.bin "${{ inputs.firmware_url }}"
+          ls -lh fw.bin
+          if unzip -tq fw.bin >/dev/null 2>&1; then
+            unzip -o -q fw.bin
+          else
+            sudo apt-get install -y -qq p7zip-full
+            7z x -y fw.bin >/dev/null
+          fi
+          echo "--- 找到的镜像 ---"
+          find . -maxdepth 4 -name "*.img" -printf "%s\t%p\n" | sort -rn | head -10
+
+      - name: 跑硬件指纹
+        run: |
+          set -e
+          HINT="${{ inputs.workdir_hint }}"
+          if [ -n "$HINT" ] && [ -d "fw/$HINT" ]; then
+            TARGET="fw/$HINT"
+          else
+            BOOT=$(find fw -name boot.img | head -1)
+            if [ -z "$BOOT" ]; then echo "没找到 boot.img"; exit 1; fi
+            TARGET=$(dirname "$BOOT")
+          fi
+          echo "扫描目标: $TARGET"
+          python3 scripts/hw_fingerprint.py "$TARGET" || true
+          echo "===== 报告 ====="
+          cat hw_report.txt || echo "（无输出）"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: hw-report
+          path: hw_report.txt
+          if-no-files-found: warn
