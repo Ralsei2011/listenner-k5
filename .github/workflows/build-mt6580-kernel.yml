@@ -113,15 +113,9 @@ jobs:
         run: |
           cd "$WORK/kernel"
           export ARCH=arm CROSS_COMPILE="$CROSS"
-          # MTK 的 tools/dct/*.py 是 Python 2 语法（print 语句 / except X, e），
-          # ubuntu-22.04 只有 py3，先就地转一遍，否则 archprepare 阶段的 DrvGen 必挂
-          sudo apt-get install -y -qq python3-lib2to3 || true
-          if command -v 2to3 >/dev/null 2>&1; then
-            echo "用 2to3 转换 tools/dct"
-            2to3 -w -n tools/dct >/tmp/2to3.log 2>&1 && echo "转换完成" || { echo "2to3 有报错，继续"; tail -5 /tmp/2to3.log; }
-          else
-            echo "警告: 没有 2to3，DrvGen 很可能编译失败"
-          fi
+          # MTK 的 tools/dct/*.py 是 Python 2 语法，DrvGen 在 archprepare 阶段就要跑，
+          # 不转成 py3 整个编译会停在 prepare
+          python3 "$GITHUB_WORKSPACE/scripts/fix_dct_py3.py" "$WORK/kernel"
           make O=out "${{ inputs.defconfig || 'k80_bsp_defconfig' }}"
           if [ -x scripts/config ]; then
             scripts/config --file out/.config \
