@@ -88,7 +88,7 @@ jobs:
           git clone --depth=1 -b lineage-19.1 \
             https://github.com/LineageOS/android_prebuilts_gcc_linux-x86_arm_arm-linux-androideabi-4.9 tc
           if tc/bin/arm-linux-androideabi-gcc --version >/dev/null 2>&1; then
-            echo "CROSS=tc/bin/arm-linux-androideabi-" >> "$GITHUB_ENV"
+            echo "CROSS=$WORK/tc/bin/arm-linux-androideabi-" >> "$GITHUB_ENV"
             echo "工具链 OK: AOSP prebuilt GCC 4.9"
           else
             echo "预编译工具链跑不起来，回退到系统 arm-gcc"
@@ -113,6 +113,15 @@ jobs:
         run: |
           cd "$WORK/kernel"
           export ARCH=arm CROSS_COMPILE="$CROSS"
+          # MTK 的 tools/dct/*.py 是 Python 2 语法（print 语句 / except X, e），
+          # ubuntu-22.04 只有 py3，先就地转一遍，否则 archprepare 阶段的 DrvGen 必挂
+          sudo apt-get install -y -qq python3-lib2to3 || true
+          if command -v 2to3 >/dev/null 2>&1; then
+            echo "用 2to3 转换 tools/dct"
+            2to3 -w -n tools/dct >/tmp/2to3.log 2>&1 && echo "转换完成" || { echo "2to3 有报错，继续"; tail -5 /tmp/2to3.log; }
+          else
+            echo "警告: 没有 2to3，DrvGen 很可能编译失败"
+          fi
           make O=out "${{ inputs.defconfig || 'k80_bsp_defconfig' }}"
           if [ -x scripts/config ]; then
             scripts/config --file out/.config \
@@ -136,7 +145,8 @@ jobs:
               exit 1
             }
           echo "编译通过，产物："
-          ls -lh out/arch/arm/boot/zImage out/arch/arm/boot/dts/*.dtb | head -20
+          ls -lh out/arch/arm/boot/zImage out/arch/arm/boot/zImage-dtb 2>/dev/null | head -5
+          ls -lh out/arch/arm/boot/dts/mt6580*.dtb 2>/dev/null | head -5
 
       - name: 10. 回传编译日志到 _ci-logs 分支
         if: always()
@@ -165,11 +175,10 @@ jobs:
         run: |
           cd "$WORK/kernel"
           wget -q -O ramdisk.img "${{ inputs.ramdisk_url }}"
-          DT=$(ls out/arch/arm/boot/dts/mt6580*.dtb 2>/dev/null | head -1)
+          KERNEL=$(ls out/arch/arm/boot/zImage-dtb 2>/dev/null || echo out/arch/arm/boot/zImage)
           python3 "$GITHUB_WORKSPACE/scripts/mkbootimg_legacy.py" \
-            --kernel out/arch/arm/boot/zImage \
+            --kernel "$KERNEL" \
             --ramdisk ramdisk.img \
-            ${DT:+--dt "$DT"} \
             --out "$GITHUB_WORKSPACE/boot-6580.img"
 
       - name: 12. 上传产物
@@ -180,6 +189,7 @@ jobs:
           if-no-files-found: warn
           path: |
             ${{ env.WORK }}/kernel/out/arch/arm/boot/zImage
+            ${{ env.WORK }}/kernel/out/arch/arm/boot/zImage-dtb
             ${{ env.WORK }}/kernel/out/arch/arm/boot/dts/*.dtb
             ${{ env.WORK }}/kernel/build.log
             boot-6580.img
