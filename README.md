@@ -45,10 +45,22 @@
 .github/workflows/hw-fingerprint.yml        阶段 0：硬件指纹扫描（挖 LCM / 触控 / 功放型号）
 kernel/lcm/st7701s_wvga_boeips24/           K5 面板驱动（序列逐字节取自 lk.img）
 scripts/apply_overlay.py                    把面板驱动注入内核树 + 改 defconfig + 补 lcm_driver_list
+scripts/fix_dct_py3.py                      MTK tools/dct 的 py2→py3 转换（DrvGen 在 prepare 阶段必跑）
 scripts/mkbootimg_legacy.py                 无依赖 boot.img 打包器（K5 原始头参数已内置）
 scripts/hw_fingerprint.py                   指纹脚本本体，可本地直接跑
 docs/panel_st7701s_wvga_boeips24.md         面板逆向结果、时序推算、校准清单
+docs/build-chain.md                         4.9 内核构建链、已踩平的坑、当前阶段边界
 ```
+
+## 构建状态
+
+`build-mt6580-kernel` 已跑通（run #6）：`k80 alps-9.0 (Linux 4.9.117)` + K5 面板驱动，
+产物 `zImage`（Artifacts 里约 6.6 MB）。日志里可确认
+`CC drivers/misc/mediatek/lcm/st7701s_wvga_boeips24/st7701s_wvga_boeips24.o`。
+
+**当前只出 `zImage`，不出 dtb**：dtb 依赖板级 `cust.dtsi`（GPIO/EINT/I2C 表），
+k80 的 `.dws` 是旧二进制格式且在 Linux 下跑不了 DrvGen，K5 的引脚配置也得单独取。
+这块属于下一步，详见 `docs/build-chain.md`。
 
 ## 流水线用法
 
