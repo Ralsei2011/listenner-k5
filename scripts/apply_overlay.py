@@ -31,23 +31,87 @@ def fail(msg):
     sys.exit(1)
 
 
-def patch_defconfig(path: Path, panel: str):
+def _set_key(text, key, value, quoted=False):
+    pat = re.compile(rf"^#?\s*{re.escape(key)}[= ].*$", re.M)
+    line = f'{key}="{value}"' if quoted else f"{key}={value}"
+    if pat.search(text):
+        return pat.sub(line, text, count=1)
+    return text.rstrip("\n") + "\n" + line + "\n"
+
+
+def _disable_key(text, key):
+    """写成 '# CONFIG_X is not set' —— kconfig 的关闭语法"""
+    pat = re.compile(rf"^{re.escape(key)}=.*$", re.M)
+    line = f"# {key} is not set"
+    if pat.search(text):
+        return pat.sub(line, text, count=1)
+    if f"# {key} is not set" in text:
+        return text
+    return text.rstrip("\n") + "\n" + line + "\n"
+
+
+def patch_defconfig(path: Path, panel: str, project: str = "k5_bsp"):
     if not path.exists():
         fail(f"defconfig 不存在: {path}")
     text = path.read_text(encoding="utf-8", errors="replace")
 
-    def set_key(text, key, value):
-        pat = re.compile(rf"^{re.escape(key)}=.*$", re.M)
-        line = f'{key}="{value}"' if not value.isdigit() else f"{key}={value}"
-        if pat.search(text):
-            return pat.sub(line, text)
-        return text.rstrip("\n") + "\n" + line + "\n"
+    # 板级项目名：决定 dws/项目目录、dtb 名、部分驱动取哪套板级参数
+    text = _set_key(text, "CONFIG_ARCH_MTK_PROJECT", project, quoted=True)
 
-    text = set_key(text, "CONFIG_CUSTOM_KERNEL_LCM", panel)
-    text = set_key(text, "CONFIG_LCM_WIDTH", str(WIDTH))
-    text = set_key(text, "CONFIG_LCM_HEIGHT", str(HEIGHT))
+    # 面板
+    text = _set_key(text, "CONFIG_CUSTOM_KERNEL_LCM", panel, quoted=True)
+    text = _set_key(text, "CONFIG_LCM_WIDTH", str(WIDTH))
+    text = _set_key(text, "CONFIG_LCM_HEIGHT", str(HEIGHT))
+
+    # dtb 内置到 zImage 尾部，且不做 dtbo overlay。
+    # K5 分区表里没有 dtbo 分区，overlay 模式无法加载。
+    text = _set_key(text, "CONFIG_BUILD_ARM_APPENDED_DTB_IMAGE", "y")
+    text = _set_key(text, "CONFIG_BUILD_ARM_APPENDED_DTB_IMAGE_NAMES", project, quoted=True)
+    text = _disable_key(text, "CONFIG_MTK_DTBO_FEATURE")
+    text = _disable_key(text, "CONFIG_BUILD_ARM_DTB_OVERLAY_IMAGE")
+
+    # 运行时也要能从 zImage 尾部找 dtb：K5 的 LK 是 3.10 时代的，
+    # 不会给内核传 dtb 指针，只能靠 appended-dtb 自寻址。
+    # ATAG_DTB_COMPAT 用来把老 LK 传的 atags 合并进 dtb。
+    text = _set_key(text, "CONFIG_ARM_APPENDED_DTB", "y")
+    text = _set_key(text, "CONFIG_ARM_ATAG_DTB_COMPAT", "y")
+    text = _set_key(text, "CONFIG_ARM_ATAG_DTB_COMPAT_CMDLINE_EXTEND", "y")
+
+    # 触摸：k80 参考板默认 GT1151，本机是 FocalTech FTS(ft6x06)
+    text = _disable_key(text, "CONFIG_TOUCHSCREEN_MTK_GT1151")
+    text = _set_key(text, "CONFIG_TOUCHSCREEN_MTK_FOCALTECH_TS", "y")
+
     path.write_text(text, encoding="utf-8")
     print(f"[overlay] defconfig 已更新: {path.name}")
+
+
+def install_dts(kdir: Path, project: str = "k5_bsp"):
+    """把 K5 板级 dts 放进 arch/arm/boot/dts/ 并在 Makefile 里登记。"""
+    here = Path(__file__).resolve().parent.parent
+    src = here / "kernel" / "dts" / f"{project}.dts"
+    if not src.exists():
+        fail(f"板级 dts 不存在: {src}")
+    dts_dir = kdir / "arch" / "arm" / "boot" / "dts"
+    if not dts_dir.is_dir():
+        fail(f"内核树里没有 dts 目录: {dts_dir}")
+    dst = dts_dir / f"{project}.dts"
+    dst.write_text(src.read_text(encoding="utf-8"), encoding="utf-8")
+    print(f"[overlay] 板级 dts 已复制 -> {dst}")
+
+    mk = dts_dir / "Makefile"
+    text = mk.read_text(encoding="utf-8", errors="replace")
+    entry = f"{project}.dtb"
+    if entry in text:
+        print(f"[overlay] Makefile 已有 {entry}")
+        return
+    anchor = "dtb-$(CONFIG_ARCH_MEDIATEK) += \\"
+    idx = text.find(anchor)
+    if idx < 0:
+        fail("dts/Makefile 里找不到 CONFIG_ARCH_MEDIATEK 条目")
+    end = text.find("\n", idx) + 1
+    text = text[:end] + f"    {entry} \\\n" + text[end:]
+    mk.write_text(text, encoding="utf-8")
+    print(f"[overlay] dts/Makefile 已加入 {entry}")
 
 
 def patch_lcm_list_hdr(path: Path, drv: str):
@@ -105,11 +169,15 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("kernel_dir")
     ap.add_argument("--panel", default=DEFAULT_PANEL)
+    ap.add_argument("--project", default="k5_bsp")
+    ap.add_argument("--skip-dts", action="store_true",
+                    help="只注入面板驱动，不动板级 dts")
     ap.add_argument("--keep-drvgen", action="store_true",
                     help="保留板级 dws（只有换成 XML 格式的 dws 时才需要）")
     args = ap.parse_args()
 
     panel = args.panel
+    project = args.project
     kdir = Path(args.kernel_dir).resolve()
     here = Path(__file__).resolve().parent.parent
     src = here / "kernel" / "lcm" / panel
@@ -130,10 +198,13 @@ def main():
     if not cfg_candidates:
         fail("找不到 6580/k80 defconfig")
     for cfg in cfg_candidates:
-        patch_defconfig(cfg, panel)
+        patch_defconfig(cfg, panel, project)
 
     patch_lcm_list_hdr(lcm_dir / "mt65xx_lcm_list.h", drv)
     patch_lcm_list_c(lcm_dir / "mt65xx_lcm_list.c", drv)
+
+    if not args.skip_dts:
+        install_dts(kdir, project)
 
     if not args.keep_drvgen:
         disable_drvgen(kdir)
