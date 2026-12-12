@@ -1,96 +1,154 @@
 name: build-mt6580-kernel
 
-# 用法：把本文件放到你 GitHub 仓库的 .github/workflows/ 下，
-# 打开仓库 Actions 页面 -> 选中 build-mt6580-kernel -> Run workflow，
-# 填入内核仓库地址 / 分支 / defconfig，跑完在 Artifacts 里下 zImage。
+# 用法：Actions -> build-mt6580-kernel -> Run workflow。
+# 默认参数已调成 Listenner K5 可直接用的组合：
+#   k80 alps-9.0 (Linux 4.9.117, MT6580) + 本仓库的 ST7701S 面板驱动
 on:
   workflow_dispatch:
     inputs:
       kernel_repo:
-        description: "内核源码仓库 (git URL)"
+        description: '内核源码仓库地址'
+        default: 'https://github.com/mrsnailo/android_kernel_mediatek_k80'
         required: true
       kernel_ref:
-        description: "分支 / tag / commit"
+        description: '分支或 tag（alps-9.0 = Linux 4.9.117 / alps-8.1 = 3.18.79）'
+        default: 'alps-9.0'
         required: true
-        default: "master"
       defconfig:
-        description: "defconfig 名（不带 _defconfig 后缀）"
+        description: 'defconfig 文件名（带 _defconfig）'
+        default: 'k80_bsp_defconfig'
         required: true
-        default: "magc6580_we_l"
-      arch:
-        description: "架构：arm 或 arm64"
+      panel:
+        description: 'LCM 驱动目录名（本仓库 kernel/lcm/ 下）'
+        default: 'st7701s_wvga_boeips24'
         required: true
-        default: "arm"
+      ramdisk_url:
+        description: '可选：ramdisk.img 直链，填了就顺带打包 boot.img'
+        default: ''
+        required: false
+  push:
+    paths:
+      - 'kernel/**'
+      - 'scripts/**'
+      - 'docs/**'
+      - '.github/workflows/build-mt6580-kernel.yml'
 
 jobs:
   build:
     runs-on: ubuntu-22.04
-    timeout-minutes: 350           # GH 单 job 上限 6h，留余量
-    steps:
-      - name: 1. 腾出磁盘空间（关键：/ 只有 14G）
-        run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
-                      /usr/local/share/boost /usr/share/swift "$AGENT_TOOLSDIRECTORY" || true
-          sudo apt-get clean
-          df -h / /mnt
+    timeout-minutes: 340           # GH 单 job 上限 6h，留余量
 
-      - name: 2. 安装交叉编译工具链与依赖
+    steps:
+      - name: 1. 腾出磁盘空间（/ 只有 14G）
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost \
+                      /usr/local/lib/android/sdk/ndk "$AGENT_TOOLSDIRECTORY" || true
+          sudo apt-get clean
+          df -h /
+
+      - uses: actions/checkout@v4
+
+      - name: 2. 安装依赖
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq build-essential bc bison flex libssl-dev \
-            libncurses5-dev libncursesw5-dev device-tree-compiler zip unzip \
-            cpio rsync git ccache python3 python-is-python3
-          if [ "${{ inputs.arch }}" = "arm" ]; then
-            sudo apt-get install -y -qq gcc-arm-linux-gnueabihf
-            echo "CROSS=arm-linux-gnueabihf-" >> $GITHUB_ENV
-          else
-            sudo apt-get install -y -qq gcc-aarch64-linux-gnu
-            echo "CROSS=aarch64-linux-gnu-" >> $GITHUB_ENV
-          fi
+            libelf-dev device-tree-compiler zip unzip rsync wget
+          # AOSP GCC 4.9 预编译工具链是 32 位宿主程序，需要 i386 运行库
+          sudo dpkg --add-architecture i386 || true
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libc6:i386 libstdc++6:i386 zlib1g:i386 || true
 
-      - name: 3. 加 swap（7G 内存编内核很容易 OOM）
+      - name: 3. 准备编译目录（/mnt 约 74G）
         run: |
-          sudo fallocate -l 6G /mnt/swapfile
-          sudo chmod 600 /mnt/swapfile
-          sudo mkswap /mnt/swapfile
-          sudo swapon /mnt/swapfile
+          WORK=/mnt/kbuild
+          if ! mkdir -p "$WORK" 2>/dev/null; then
+            WORK="$RUNNER_TEMP/kbuild"
+            mkdir -p "$WORK"
+          fi
+          echo "WORK=$WORK" >> "$GITHUB_ENV"
+          df -h "$WORK"
+
+      - name: 4. 加 swap（7G 内存编内核容易 OOM）
+        run: |
+          if [ -d /mnt ] && [ ! -f /mnt/swapfile ]; then
+            sudo fallocate -l 6G /mnt/swapfile || sudo dd if=/dev/zero of=/mnt/swapfile bs=1M count=6144
+            sudo chmod 600 /mnt/swapfile
+            sudo mkswap /mnt/swapfile
+            sudo swapon /mnt/swapfile
+          fi
           free -h
 
-      - name: 4. 克隆内核源码到 /mnt（那块盘 ~74G，别放工作目录）
+      - name: 5. 获取交叉工具链
         run: |
-          mkdir -p /mnt/build && cd /mnt/build
-          git clone --depth 1 --branch "${{ inputs.kernel_ref }}" \
-            "${{ inputs.kernel_repo }}" kernel || \
-          (git clone "${{ inputs.kernel_repo }}" kernel && cd kernel && git checkout "${{ inputs.kernel_ref }}")
+          set +e
+          cd "$WORK"
+          rm -rf tc
+          git clone --depth=1 -b lineage-19.1 \
+            https://github.com/LineageOS/android_prebuilts_gcc_linux-x86_arm_arm-linux-androideabi-4.9 tc
+          if tc/bin/arm-linux-androideabi-gcc --version >/dev/null 2>&1; then
+            echo "CROSS=tc/bin/arm-linux-androideabi-" >> "$GITHUB_ENV"
+            echo "工具链 OK: AOSP prebuilt GCC 4.9"
+          else
+            echo "预编译工具链跑不起来，回退到系统 arm-gcc"
+            sudo apt-get install -y -qq gcc-arm-linux-gnueabi
+            echo "CROSS=arm-linux-gnueabi-" >> "$GITHUB_ENV"
+          fi
+
+      - name: 6. 拉内核源码
+        run: |
+          cd "$WORK"
+          rm -rf kernel
+          git clone --depth=1 -b "${{ inputs.kernel_ref || 'alps-9.0' }}" \
+            "${{ inputs.kernel_repo || 'https://github.com/mrsnailo/android_kernel_mediatek_k80' }}" kernel
           du -sh kernel
 
-      - name: 5. 编译
-        working-directory: /mnt/build/kernel
-        env:
-          CCACHE_DIR: /mnt/ccache
-          CCACHE_MAXSIZE: 3G
+      - name: 7. 挂入 K5 面板驱动
         run: |
-          set -e
-          make O=out ARCH=${{ inputs.arch }} CROSS_COMPILE=$CROSS \
-               CC="ccache ${CROSS}gcc" "${{ inputs.defconfig }}_defconfig"
-          make O=out ARCH=${{ inputs.arch }} CROSS_COMPILE=$CROSS \
-               CC="ccache ${CROSS}gcc" -j$(nproc --ignore=1) 2>&1 | tail -60
-          ls -lh out/arch/${{ inputs.arch }}/boot/
+          python3 scripts/apply_overlay.py "$WORK/kernel" \
+            --panel "${{ inputs.panel || 'st7701s_wvga_boeips24' }}"
 
-      - name: 6. 打包产物
-        if: always()
+      - name: 8. 配置内核
         run: |
-          mkdir -p /mnt/art
-          cd /mnt/build/kernel/out/arch/${{ inputs.arch }}/boot || exit 0
-          cp -v Image.gz-dtb Image zImage 2>/dev/null /mnt/art/ || true
-          find . -name "*.dtb" -exec cp -v {} /mnt/art/ \; 2>/dev/null || true
-          cd /mnt/build/kernel
-          (git log -1 --oneline > /mnt/art/BUILD_INFO.txt) || true
-          ls -lh /mnt/art
+          cd "$WORK/kernel"
+          export ARCH=arm CROSS_COMPILE="$CROSS"
+          make O=out "${{ inputs.defconfig || 'k80_bsp_defconfig' }}"
+          if [ -x scripts/config ]; then
+            scripts/config --file out/.config \
+              -d MODULE_SIG -d MODULE_SIG_FORCE -d SYSTEM_TRUSTED_KEYS \
+              -d DEBUG_INFO -e CONFIG_MTK_LCM
+          fi
+          make O=out olddefconfig
+          echo "----- 关键配置 -----"
+          grep -E 'CONFIG_CUSTOM_KERNEL_LCM|CONFIG_LCM_(WIDTH|HEIGHT)|CONFIG_MTK_PLATFORM|CONFIG_MTK_LCM=' \
+            out/.config || true
 
-      - uses: actions/upload-artifact@v4
+      - name: 9. 编译 zImage 与 dtb
+        run: |
+          cd "$WORK/kernel"
+          export ARCH=arm CROSS_COMPILE="$CROSS"
+          make O=out -j"$(nproc --ignore=1)" KCFLAGS="-Wno-error" \
+            zImage dtbs 2>&1 | tee "$WORK/kernel/build.log"
+
+      - name: 10. 打包 boot.img
+        if: ${{ inputs.ramdisk_url != '' }}
+        run: |
+          cd "$WORK/kernel"
+          wget -q -O ramdisk.img "${{ inputs.ramdisk_url }}"
+          DT=$(ls out/arch/arm/boot/dts/mt6580*.dtb 2>/dev/null | head -1)
+          python3 "$GITHUB_WORKSPACE/scripts/mkbootimg_legacy.py" \
+            --kernel out/arch/arm/boot/zImage \
+            --ramdisk ramdisk.img \
+            ${DT:+--dt "$DT"} \
+            --out "$GITHUB_WORKSPACE/boot-6580.img"
+
+      - name: 11. 上传产物
         if: always()
+        uses: actions/upload-artifact@v4
         with:
-          name: kernel-${{ github.run_number }}
-          path: /mnt/art
+          name: kernel-mt6580-${{ inputs.kernel_ref || 'alps-9.0' }}
           if-no-files-found: warn
+          path: |
+            /mnt/kbuild/kernel/out/arch/arm/boot/zImage
+            /mnt/kbuild/kernel/out/arch/arm/boot/dts/*.dtb
+            /mnt/kbuild/kernel/build.log
+            boot-6580.img

@@ -1,0 +1,7 @@
+* text=auto eol=lf
+
+# Windows 下也不要把 CRLF 带进构建脚本/Makefile
+*.sh text eol=lf
+Makefile text eol=lf
+*.py text eol=lf
+*.yml text eol=lf

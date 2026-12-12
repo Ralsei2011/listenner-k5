@@ -41,26 +41,38 @@
 ## 目录
 
 ```
-.github/workflows/build-mt6580-kernel.yml   内核交叉编译流水线（arm/arm64 可切换）
+.github/workflows/build-mt6580-kernel.yml   内核交叉编译流水线（默认 k80 alps-9.0 / Linux 4.9.117）
 .github/workflows/hw-fingerprint.yml        阶段 0：硬件指纹扫描（挖 LCM / 触控 / 功放型号）
+kernel/lcm/st7701s_wvga_boeips24/           K5 面板驱动（序列逐字节取自 lk.img）
+scripts/apply_overlay.py                    把面板驱动注入内核树 + 改 defconfig + 补 lcm_driver_list
+scripts/mkbootimg_legacy.py                 无依赖 boot.img 打包器（K5 原始头参数已内置）
 scripts/hw_fingerprint.py                   指纹脚本本体，可本地直接跑
+docs/panel_st7701s_wvga_boeips24.md         面板逆向结果、时序推算、校准清单
 ```
 
 ## 流水线用法
 
 ### 1) build-mt6580-kernel
 
-Actions → `build-mt6580-kernel` → Run workflow，填：
+Actions → `build-mt6580-kernel` → Run workflow，默认值已经是可用组合：
 
-- `kernel_repo`：MT6580 内核源码 git 地址
-- `kernel_ref`：分支 / tag / commit
-- `defconfig`：如 `magc6580_we_l`（不确定就先看 `arch/arm/configs/` 里带 magc6580 的那个）
-- `arch`：`arm`
+- `kernel_repo`：`https://github.com/mrsnailo/android_kernel_mediatek_k80`
+- `kernel_ref`：`alps-9.0`（Linux **4.9.117**，另一条 `alps-8.1` 是 3.18.79）
+- `defconfig`：`k80_bsp_defconfig`（MT6580 / k80_bsp 工程）
+- `panel`：`st7701s_wvga_boeips24`
+- `ramdisk_url`：可选，填了就连 ramdisk 一起打成 `boot-6580.img`
 
-产物在运行页 Artifacts 里下载。工作流已处理：14GB 根盘清理、源码放 `/mnt`（74GB）、6GB swap、6h 超时、`if: always()` 兜底出包。
+流水线会自动：清 14GB 根盘 → 装 i386 运行库 → 拉 AOSP GCC 4.9（跑不起来回退系统 arm-gcc）
+→ 克隆内核 → 注入面板驱动 → 关 MODULE_SIG → `zImage dtbs` → 上传 Artifacts。
+
+产物：`zImage`、`mt6580*.dtb`、`build.log`，以及（填了 ramdisk 时）`boot-6580.img`。
 
 ## 已知限制
 
-1. 备份中没有内核源码 / device tree / HAL 源码，编译类任务需先补齐源码。
-2. GSI 不可用：见 `ListennerK5_分析报告.md`，Treble 五要素全缺，且 SoC 仅 32 位。
-3. 重打包 boot.img 参数：base `0x80008000`、page_size `2048`、cmdline `bootopt=64S3,32S1,32S1`。
+1. 备份中没有内核源码 / device tree / HAL 源码，内核侧改用同平台开源树（k80 alps-9.0）。
+2. GSI 不是“芯片不支持”，而是 K5 固件停在 5.1 非 Treble：需用 4.9 Treble 底座 + `arm-aonly` 32 位 GSI，
+   并给 flash 布局补出 `vendor` 分区。详见 `ListennerK5_分析报告.md`。
+3. 重打包 boot.img 参数：base `0x80000000`、kernel `0x80008000`、ramdisk `0x04000000`、
+   tags `0x8e000000`、page_size `2048`、cmdline `bootopt=64S3,32S1,32S1`。
+4. 音频功放 AW87xxx 驱动尚未并入（扬声器可能无声，耳机正常）。
+

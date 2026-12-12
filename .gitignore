@@ -8,12 +8,15 @@
 *.tar.gz
 
 # 解包中间产物
-out/
-build/
-kernel/
+/out/
+/build/
+/kernel-out/
 *.cpio
 *.dtb
 *.zImage
+
+# 抓取来的第三方源码模板（不入库）
+work/
 
 # 本地凭据
 .env
@@ -25,3 +28,6 @@ kernel/
 
 # 扫描输出
 hw_report.txt
+
+# 本地抓取的设备日志
+_dev/
