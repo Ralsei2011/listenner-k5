@@ -1,0 +1,96 @@
+name: build-mt6580-kernel
+
+# 用法：把本文件放到你 GitHub 仓库的 .github/workflows/ 下，
+# 打开仓库 Actions 页面 -> 选中 build-mt6580-kernel -> Run workflow，
+# 填入内核仓库地址 / 分支 / defconfig，跑完在 Artifacts 里下 zImage。
+on:
+  workflow_dispatch:
+    inputs:
+      kernel_repo:
+        description: "内核源码仓库 (git URL)"
+        required: true
+      kernel_ref:
+        description: "分支 / tag / commit"
+        required: true
+        default: "master"
+      defconfig:
+        description: "defconfig 名（不带 _defconfig 后缀）"
+        required: true
+        default: "magc6580_we_l"
+      arch:
+        description: "架构：arm 或 arm64"
+        required: true
+        default: "arm"
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 350           # GH 单 job 上限 6h，留余量
+    steps:
+      - name: 1. 腾出磁盘空间（关键：/ 只有 14G）
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+                      /usr/local/share/boost /usr/share/swift "$AGENT_TOOLSDIRECTORY" || true
+          sudo apt-get clean
+          df -h / /mnt
+
+      - name: 2. 安装交叉编译工具链与依赖
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq build-essential bc bison flex libssl-dev \
+            libncurses5-dev libncursesw5-dev device-tree-compiler zip unzip \
+            cpio rsync git ccache python3 python-is-python3
+          if [ "${{ inputs.arch }}" = "arm" ]; then
+            sudo apt-get install -y -qq gcc-arm-linux-gnueabihf
+            echo "CROSS=arm-linux-gnueabihf-" >> $GITHUB_ENV
+          else
+            sudo apt-get install -y -qq gcc-aarch64-linux-gnu
+            echo "CROSS=aarch64-linux-gnu-" >> $GITHUB_ENV
+          fi
+
+      - name: 3. 加 swap（7G 内存编内核很容易 OOM）
+        run: |
+          sudo fallocate -l 6G /mnt/swapfile
+          sudo chmod 600 /mnt/swapfile
+          sudo mkswap /mnt/swapfile
+          sudo swapon /mnt/swapfile
+          free -h
+
+      - name: 4. 克隆内核源码到 /mnt（那块盘 ~74G，别放工作目录）
+        run: |
+          mkdir -p /mnt/build && cd /mnt/build
+          git clone --depth 1 --branch "${{ inputs.kernel_ref }}" \
+            "${{ inputs.kernel_repo }}" kernel || \
+          (git clone "${{ inputs.kernel_repo }}" kernel && cd kernel && git checkout "${{ inputs.kernel_ref }}")
+          du -sh kernel
+
+      - name: 5. 编译
+        working-directory: /mnt/build/kernel
+        env:
+          CCACHE_DIR: /mnt/ccache
+          CCACHE_MAXSIZE: 3G
+        run: |
+          set -e
+          make O=out ARCH=${{ inputs.arch }} CROSS_COMPILE=$CROSS \
+               CC="ccache ${CROSS}gcc" "${{ inputs.defconfig }}_defconfig"
+          make O=out ARCH=${{ inputs.arch }} CROSS_COMPILE=$CROSS \
+               CC="ccache ${CROSS}gcc" -j$(nproc --ignore=1) 2>&1 | tail -60
+          ls -lh out/arch/${{ inputs.arch }}/boot/
+
+      - name: 6. 打包产物
+        if: always()
+        run: |
+          mkdir -p /mnt/art
+          cd /mnt/build/kernel/out/arch/${{ inputs.arch }}/boot || exit 0
+          cp -v Image.gz-dtb Image zImage 2>/dev/null /mnt/art/ || true
+          find . -name "*.dtb" -exec cp -v {} /mnt/art/ \; 2>/dev/null || true
+          cd /mnt/build/kernel
+          (git log -1 --oneline > /mnt/art/BUILD_INFO.txt) || true
+          ls -lh /mnt/art
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: kernel-${{ github.run_number }}
+          path: /mnt/art
+          if-no-files-found: warn

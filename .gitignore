@@ -1,0 +1,27 @@
+# 固件镜像：体积巨大，禁止入库
+*.img
+*.bin
+*.img.gz
+*.zip
+*.7z
+*.tar
+*.tar.gz
+
+# 解包中间产物
+out/
+build/
+kernel/
+*.cpio
+*.dtb
+*.zImage
+
+# 本地凭据
+.env
+*.key
+*.pem
+
+# WorkBuddy 本地项目数据
+.workbuddy/
+
+# 扫描输出
+hw_report.txt
