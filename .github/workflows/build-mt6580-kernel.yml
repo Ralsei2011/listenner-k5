@@ -37,6 +37,8 @@ jobs:
   build:
     runs-on: ubuntu-22.04
     timeout-minutes: 340           # GH 单 job 上限 6h，留余量
+    permissions:
+      contents: write              # 允许把编译日志回传到 _ci-logs 分支
 
     steps:
       - name: 1. 腾出磁盘空间（/ 只有 14G）
@@ -124,12 +126,41 @@ jobs:
 
       - name: 9. 编译 zImage 与 dtb
         run: |
+          set -o pipefail
           cd "$WORK/kernel"
           export ARCH=arm CROSS_COMPILE="$CROSS"
           make O=out -j"$(nproc --ignore=1)" KCFLAGS="-Wno-error" \
-            zImage dtbs 2>&1 | tee "$WORK/kernel/build.log"
+            zImage dtbs > build.log 2>&1 || {
+              echo "编译失败，末尾 80 行："
+              tail -n 80 build.log
+              exit 1
+            }
+          echo "编译通过，产物："
+          ls -lh out/arch/arm/boot/zImage out/arch/arm/boot/dts/*.dtb | head -20
 
-      - name: 10. 打包 boot.img
+      - name: 10. 回传编译日志到 _ci-logs 分支
+        if: always()
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          cp "$WORK/kernel/build.log" "$GITHUB_WORKSPACE/ci-build.log" 2>/dev/null \
+            || echo "build.log 不存在（配置阶段就失败了）" > "$GITHUB_WORKSPACE/ci-build.log"
+          cd "$GITHUB_WORKSPACE"
+          git config user.name "ci-bot"
+          git config user.email "ci-bot@users.noreply.github.com"
+          if git ls-remote --exit-code --heads origin _ci-logs >/dev/null 2>&1; then
+            git fetch origin _ci-logs --depth=1
+            git checkout -B _ci-logs FETCH_HEAD
+          else
+            git checkout -B _ci-logs
+          fi
+          mkdir -p _ci
+          mv ci-build.log _ci/build.log
+          git add -f _ci/build.log
+          git commit -m "ci: build log ${GITHUB_SHA::7}" || echo "日志无变化"
+          git push -f "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" _ci-logs
+
+      - name: 11. 打包 boot.img
         if: ${{ inputs.ramdisk_url != '' }}
         run: |
           cd "$WORK/kernel"
@@ -141,14 +172,20 @@ jobs:
             ${DT:+--dt "$DT"} \
             --out "$GITHUB_WORKSPACE/boot-6580.img"
 
-      - name: 11. 上传产物
+      - name: 12. 上传产物
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: kernel-mt6580-${{ inputs.kernel_ref || 'alps-9.0' }}
           if-no-files-found: warn
           path: |
-            /mnt/kbuild/kernel/out/arch/arm/boot/zImage
-            /mnt/kbuild/kernel/out/arch/arm/boot/dts/*.dtb
-            /mnt/kbuild/kernel/build.log
+            ${{ env.WORK }}/kernel/out/arch/arm/boot/zImage
+            ${{ env.WORK }}/kernel/out/arch/arm/boot/dts/*.dtb
+            ${{ env.WORK }}/kernel/build.log
             boot-6580.img
+
+      - name: 13. 日志尾部显示在页面
+        if: always()
+        run: |
+          echo "===== build.log 末尾 60 行 ====="
+          tail -n 60 "$WORK/kernel/build.log" 2>/dev/null || echo "(无 build.log)"
