@@ -125,10 +125,33 @@ jobs:
               -e CONFIG_ARM_APPENDED_DTB \
               -e CONFIG_ARM_ATAG_DTB_COMPAT
           fi
+          # K5 分区表里没有 dtbo 分区，overlay 模式生成的 dtb 无法被加载，
+          # 且 DTBO_FEATURE=y 会让 k5_bsp.dts 走 /plugin/ 分支（只编出 overlay
+          # 碎片，不含 SoC 描述），必须确保它是 n。
+          if grep -q '^CONFIG_MTK_DTBO_FEATURE=y' out/.config; then
+            sed -i 's/^CONFIG_MTK_DTBO_FEATURE=y/# CONFIG_MTK_DTBO_FEATURE is not set/' out/.config
+            echo "[ci] 已强制关闭 CONFIG_MTK_DTBO_FEATURE"
+          fi
           make O=out olddefconfig
-          echo "----- 关键配置 -----"
-          grep -E 'CONFIG_CUSTOM_KERNEL_LCM|CONFIG_LCM_(WIDTH|HEIGHT)|CONFIG_MTK_PLATFORM|CONFIG_MTK_LCM=|CONFIG_BUILD_ARM_APPENDED_DTB|CONFIG_ARM_APPENDED_DTB|CONFIG_ARM_ATAG_DTB_COMPAT|CONFIG_MTK_DTBO|CONFIG_ARCH_MTK_PROJECT|CONFIG_TOUCHSCREEN_MTK_(FOCALTECH_TS|GT1151)' \
-            out/.config || true
+          # 配置写进 build.log 一起回传，否则 node 上只能看到 make 的输出
+          {
+            echo "===== 关键配置 ====="
+            grep -E 'CONFIG_CUSTOM_KERNEL_LCM|CONFIG_LCM_(WIDTH|HEIGHT)|CONFIG_MTK_PLATFORM|CONFIG_MTK_LCM=|CONFIG_BUILD_ARM_APPENDED_DTB|CONFIG_ARM_APPENDED_DTB|CONFIG_ARM_ATAG_DTB_COMPAT|CONFIG_MTK_DTBO|CONFIG_ARCH_MTK_PROJECT|CONFIG_TOUCHSCREEN_MTK_(FOCALTECH_TS|GT1151)' \
+              out/.config || echo "(无匹配)"
+            echo "===== autoconf 里的 DTBO 宏 ====="
+            if [ -f include/generated/autoconf.h ]; then
+              grep -E 'CONFIG_MTK_DTBO_FEATURE|CONFIG_ARM_APPENDED_DTB' include/generated/autoconf.h || echo "(autoconf 无相关宏)"
+            else
+              grep -rE '#define CONFIG_MTK_DTBO_FEATURE' out/include/generated/autoconf.h 2>/dev/null \
+                || echo "(autoconf.h 尚未生成)"
+            fi
+          } > build.log
+          cat build.log
+
+          if grep -q '^CONFIG_MTK_DTBO_FEATURE=y' out/.config; then
+            echo "::error::CONFIG_MTK_DTBO_FEATURE 仍为 y，k5_bsp.dts 会编成 overlay 碎片，终止"
+            exit 1
+          fi
 
       - name: 9. 编译 zImage-dtb（内核 + K5 设备树）
         run: |
@@ -140,26 +163,63 @@ jobs:
           make O=out -j"$(nproc --ignore=1)" \
             KCFLAGS="-Wno-error -fcommon" \
             HOSTCFLAGS="-fcommon -Wno-error" \
-            zImage-dtb > build.log 2>&1 || {
+            zImage-dtb >> build.log 2>&1 || {
               echo "编译失败，末尾 80 行："
               tail -n 80 build.log
               exit 1
             }
           echo "编译通过，产物："
           ls -lh out/arch/arm/boot/zImage* out/arch/arm/boot/dts/*.dtb 2>/dev/null
-          echo "----- zImage-dtb 尾部是否带 FDT magic -----"
-          python3 - <<'PY'
-          import pathlib
-          p = pathlib.Path("out/arch/arm/boot/zImage-dtb")
-          d = p.read_bytes()
-          magic = b"\xd0\x0d\xfe\xed"
-          i = d.rfind(magic)
-          print(f"size={len(d)}  fdt_magic_at={hex(i) if i >= 0 else 'NOT FOUND'}")
-          if i >= 0:
-              import struct
-              total = struct.unpack(">I", d[i + 4:i + 8])[0]
-              print(f"dtb_total_size={total}  (magic+dtb 结束于 {hex(i + total)})")
+
+          {
+            echo "===== 产物清单 ====="
+            ls -l out/arch/arm/boot/zImage out/arch/arm/boot/zImage-dtb 2>/dev/null
+            ls -l out/arch/arm/boot/dts/k5_bsp.dtb 2>/dev/null
+            echo "===== dtb 完整性校验 ====="
+          } >> build.log
+
+          python3 - >> build.log 2>&1 <<'PY'
+          import pathlib, struct
+          dtb = pathlib.Path("out/arch/arm/boot/dts/k5_bsp.dtb")
+          img = pathlib.Path("out/arch/arm/boot/zImage-dtb")
+          MAGIC = b"\xd0\x0d\xfe\xed"
+          ok = True
+
+          if dtb.exists():
+              b = dtb.read_bytes()
+              print(f"k5_bsp.dtb size={len(b)}")
+              if b[:4] != MAGIC:
+                  print("  !! 不是有效 FDT"); ok = False
+              else:
+                  total = struct.unpack(">I", b[4:8])[0]
+                  print(f"  fdt total_size={total}")
+                  # 完整设备树（含 mt6580.dts）远大于 overlay 碎片
+                  if len(b) < 12000:
+                      print("  !! dtb 过小，疑似走了 /plugin/ overlay 分支而非完整设备树")
+                      ok = False
+                  else:
+                      print("  OK 体积符合完整设备树特征（含 SoC 描述）")
+          else:
+              print("k5_bsp.dtb 不存在"); ok = False
+
+          if img.exists():
+              d = img.read_bytes()
+              i = d.rfind(MAGIC)
+              print(f"zImage-dtb size={len(d)}  fdt_at={hex(i) if i>=0 else 'NOT FOUND'}")
+              if i < 0:
+                  print("  !! 尾部没有 FDT magic，dtb 没拼上"); ok = False
+              else:
+                  total = struct.unpack(">I", d[i+4:i+8])[0]
+                  print(f"  appended dtb total_size={total}  tail={len(d)-i} bytes")
+                  if len(d) - i != total:
+                      print("  !! 尾部残留多余字节（可能有 padding 或多个 dtb）")
+          else:
+              print("zImage-dtb 不存在"); ok = False
+
+          print("RESULT:", "PASS" if ok else "FAIL")
           PY
+
+          grep -q "RESULT: PASS" build.log || { echo "设备树校验失败"; tail -5 build.log; exit 1; }
 
       - name: 10. 回传编译日志到 _ci-logs 分支
         if: always()
