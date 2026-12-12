@@ -271,41 +271,62 @@ jobs:
           PY
           } >> build.log 2>&1 || true
 
-      - name: 11. 回传编译日志到 _ci-logs 分支
+      - name: 11. 回传编译摘要到 _ci-logs 分支
         if: always()
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          cp "$WORK/kernel/build.log" "$GITHUB_WORKSPACE/ci-build.log" 2>/dev/null \
-            || echo "build.log 不存在（配置阶段就失败了）" > "$GITHUB_WORKSPACE/ci-build.log"
-          cd "$GITHUB_WORKSPACE"
-          git config user.name "ci-bot"
-          git config user.email "ci-bot@users.noreply.github.com"
-          if git ls-remote --exit-code --heads origin _ci-logs >/dev/null 2>&1; then
-            git fetch origin _ci-logs --depth=1
-            git checkout -B _ci-logs FETCH_HEAD
-          else
-            git checkout -B _ci-logs
-          fi
-          mkdir -p _ci
-          mv ci-build.log _ci/build.log
-          git add -f _ci/build.log
-          git commit -m "ci: build log ${GITHUB_SHA::7}" || echo "日志无变化"
-          # push 可能因并发 run 抢同一个分支而被拒，重试前先重新对齐远端
-          # 注意不能用 `git push | tail`：管道退出码是 tail 的，会把失败当成功
-          for i in 1 2 3 4; do
-            if git push -f "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" _ci-logs > /tmp/push.log 2>&1; then
-              tail -3 /tmp/push.log
-              echo "日志已回传"
-              break
-            fi
-            echo "push 第 $i 次失败："
-            tail -3 /tmp/push.log
-            sleep $((i * 4))
-            git fetch origin _ci-logs --depth=1 || true
-            git reset --soft FETCH_HEAD || true
-            git commit -m "ci: build log ${GITHUB_SHA::7}" || true
-          done
+          cp "$WORK/kernel/build.log" build.log 2>/dev/null \
+            || echo "build.log 不存在（配置阶段就失败了）" > build.log
+          python3 - <<'PY'
+          import base64, json, os, re, urllib.error, urllib.request
+
+          tok = os.environ["GITHUB_TOKEN"]
+          repo = os.environ["GITHUB_REPOSITORY"]
+          API = f"https://api.github.com/repos/{repo}"
+          H = {"Authorization": "Bearer " + tok,
+               "Accept": "application/vnd.github+json",
+               "User-Agent": "ci", "Content-Type": "application/json"}
+
+          def api(method, url, body=None):
+              data = json.dumps(body).encode() if body is not None else None
+              req = urllib.request.Request(url, data=data, method=method, headers=H)
+              try:
+                  with urllib.request.urlopen(req, timeout=60) as r:
+                      return r.status, json.loads(r.read().decode() or "{}")
+              except urllib.error.HTTPError as e:
+                  return e.code, {"err": e.read().decode()[:300]}
+
+          # 编译日志有几千行、95% 是逐文件的编译输出，全部回传既慢又容易失败。
+          # 只保留带标记的关键段 + 末尾，够诊断就行。
+          txt = open("build.log", encoding="utf-8", errors="replace").read()
+          lines = txt.splitlines()
+          out, keep = [], False
+          for l in lines:
+              if re.match(r"^={3,}.*={3,}$", l.strip()):
+                  keep = True
+              if keep:
+                  out.append(l)
+              if keep and (l.strip().startswith("RESULT:") or l.strip().startswith("total=")):
+                  keep = False
+          out += ["", f"----- 原始日志 {len(lines)} 行，末尾 120 行 -----"] + lines[-120:]
+          content = "\n".join(out)
+          print(f"摘要 {len(content)} 字节 / 原始 {len(txt)} 字节")
+
+          path = "_ci/build.log"
+          url = f"{API}/contents/{path}"
+          s, cur = api("GET", f"{url}?ref=_ci-logs")
+          sha = cur.get("sha") if s == 200 else None
+          body = {"message": f"ci: build log {os.environ.get('GITHUB_SHA','')[:7]}",
+                  "content": base64.b64encode(content.encode()).decode(),
+                  "branch": "_ci-logs"}
+          if sha:
+              body["sha"] = sha
+          s, r = api("PUT", url, body)
+          print("回传结果:", s, r.get("commit", {}).get("sha", "")[:8] if s in (200, 201) else r)
+          if s not in (200, 201):
+              raise SystemExit("日志回传失败")
+          PY
 
       - name: 12. 上传产物
         if: always()
