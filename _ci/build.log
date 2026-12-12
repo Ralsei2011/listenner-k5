@@ -23,16 +23,21 @@ for i in ../arch/arm/boot/dts/k80_bsp.dts; do \
 done
   CHK     include/config/kernel.release
   UPD     include/config/kernel.release
-  File "/home/runner/work/_temp/kbuild/kernel/out/../tools/dct/DrvGen.py", line 45
-    print '''
-    ^^^^^^^^^
-SyntaxError: Missing parentheses in call to 'print'. Did you mean print(...)?
+Traceback (most recent call last):
+  File "/home/runner/work/_temp/kbuild/kernel/out/../tools/dct/DrvGen.py", line 26, in <module>
+    from obj.ChipObj import ChipObj
+  File "/home/runner/work/_temp/kbuild/kernel/tools/dct/obj/ChipObj.py", line 19, in <module>
+    from GpioObj import GpioObj
+ModuleNotFoundError: No module named 'GpioObj'
+  GEN     ./Makefile
+Traceback (most recent call last):
+  File "/home/runner/work/_temp/kbuild/kernel/out/../tools/dct/DrvGen.py", line 26, in <module>
+    from obj.ChipObj import ChipObj
+  File "/home/runner/work/_temp/kbuild/kernel/tools/dct/obj/ChipObj.py", line 19, in <module>
+    from GpioObj import GpioObj
+ModuleNotFoundError: No module named 'GpioObj'
 make[1]: *** [../scripts/drvgen/drvgen.mk:62: arch/arm/boot/dts/k80_bsp/cust.dtsi] Error 1
 make[1]: *** Waiting for unfinished jobs....
-  File "/home/runner/work/_temp/kbuild/kernel/out/../tools/dct/DrvGen.py", line 45
-    print '''
-    ^^^^^^^^^
-SyntaxError: Missing parentheses in call to 'print'. Did you mean print(...)?
 make[1]: *** [../scripts/drvgen/drvgen.mk:62: arch/arm/boot/dts/k80_bsp.dtb] Error 1
 make[1]: Leaving directory '/home/runner/work/_temp/kbuild/kernel/out'
 make: *** [Makefile:152: sub-make] Error 2
