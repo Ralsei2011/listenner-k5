@@ -235,7 +235,38 @@ jobs:
 
           grep -q "RESULT: PASS" build.log || { echo "设备树校验失败"; tail -5 build.log; exit 1; }
 
-      - name: 10. 回传编译日志到 _ci-logs 分支
+      - name: 10. 打包 boot.img（新内核 + 原厂 ramdisk）
+        run: |
+          cd "$WORK/kernel"
+          RAMDISK_URL="${{ inputs.ramdisk_url }}"
+          if [ -z "$RAMDISK_URL" ]; then
+            RAMDISK_URL="https://github.com/Ralsei2011/listenner-k5/releases/download/k5-assets/k5_ramdisk.img"
+            echo "未指定 ramdisk_url，使用仓库备份的原厂 ramdisk（Android 5.1）"
+          fi
+          wget -q -O ramdisk.img "$RAMDISK_URL" || { echo "ramdisk 下载失败: $RAMDISK_URL"; exit 1; }
+          echo "ramdisk: $(stat -c%s ramdisk.img) bytes, magic=$(head -c2 ramdisk.img | xxd -p)"
+          KERNEL=$(ls out/arch/arm/boot/zImage-dtb 2>/dev/null || echo out/arch/arm/boot/zImage)
+          echo "kernel: $KERNEL ($(stat -c%s "$KERNEL") bytes)"
+          python3 "$GITHUB_WORKSPACE/scripts/mkbootimg_legacy.py" \
+            --kernel "$KERNEL" \
+            --ramdisk ramdisk.img \
+            --out "$GITHUB_WORKSPACE/boot-6580.img"
+          ls -l "$GITHUB_WORKSPACE/boot-6580.img"
+          {
+            echo "===== boot.img 打包 ====="
+            python3 - "$GITHUB_WORKSPACE/boot-6580.img" <<'PY'
+          import struct, sys
+          d = open(sys.argv[1], "rb").read()
+          ks, ka, rs, ra, ss, sa, tg, pg = struct.unpack("<8I", d[8:40])
+          print(f"magic={d[:8]}")
+          print(f"kernel={ks}@{hex(ka)}  ramdisk={rs}@{hex(ra)}  second={ss}@{hex(sa)}")
+          print(f"tags={hex(tg)}  pagesize={pg}  name={d[48:64]!r}")
+          print(f"cmdline={d[64:64+512].split(chr(0).encode())[0].decode('latin1')}")
+          print(f"total={len(d)}")
+          PY
+          } >> build.log 2>&1 || true
+
+      - name: 11. 回传编译日志到 _ci-logs 分支
         if: always()
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -256,17 +287,6 @@ jobs:
           git add -f _ci/build.log
           git commit -m "ci: build log ${GITHUB_SHA::7}" || echo "日志无变化"
           git push -f "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" _ci-logs
-
-      - name: 11. 打包 boot.img
-        if: ${{ inputs.ramdisk_url != '' }}
-        run: |
-          cd "$WORK/kernel"
-          wget -q -O ramdisk.img "${{ inputs.ramdisk_url }}"
-          KERNEL=$(ls out/arch/arm/boot/zImage-dtb 2>/dev/null || echo out/arch/arm/boot/zImage)
-          python3 "$GITHUB_WORKSPACE/scripts/mkbootimg_legacy.py" \
-            --kernel "$KERNEL" \
-            --ramdisk ramdisk.img \
-            --out "$GITHUB_WORKSPACE/boot-6580.img"
 
       - name: 12. 上传产物
         if: always()
