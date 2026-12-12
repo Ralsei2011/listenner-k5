@@ -120,27 +120,28 @@ jobs:
           if [ -x scripts/config ]; then
             scripts/config --file out/.config \
               -d MODULE_SIG -d MODULE_SIG_FORCE -d SYSTEM_TRUSTED_KEYS \
-              -d DEBUG_INFO -e CONFIG_MTK_LCM
+              -d DEBUG_INFO -e CONFIG_MTK_LCM \
+              -d CONFIG_BUILD_ARM_APPENDED_DTB_IMAGE -d CONFIG_MTK_DTBO_FEATURE
           fi
           make O=out olddefconfig
           echo "----- 关键配置 -----"
           grep -E 'CONFIG_CUSTOM_KERNEL_LCM|CONFIG_LCM_(WIDTH|HEIGHT)|CONFIG_MTK_PLATFORM|CONFIG_MTK_LCM=' \
             out/.config || true
 
-      - name: 9. 编译 zImage 与 dtb
+      - name: 9. 编译 zImage
         run: |
           set -o pipefail
           cd "$WORK/kernel"
           export ARCH=arm CROSS_COMPILE="$CROSS"
+          # 本阶段只出 zImage：DTB 需要 K5 自己的 pin/GPIO 配置，见 docs 里的后续步骤
           make O=out -j"$(nproc --ignore=1)" KCFLAGS="-Wno-error" \
-            zImage dtbs > build.log 2>&1 || {
+            zImage > build.log 2>&1 || {
               echo "编译失败，末尾 80 行："
               tail -n 80 build.log
               exit 1
             }
           echo "编译通过，产物："
-          ls -lh out/arch/arm/boot/zImage out/arch/arm/boot/zImage-dtb 2>/dev/null | head -5
-          ls -lh out/arch/arm/boot/dts/mt6580*.dtb 2>/dev/null | head -5
+          ls -lh out/arch/arm/boot/zImage*
 
       - name: 10. 回传编译日志到 _ci-logs 分支
         if: always()

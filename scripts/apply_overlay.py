@@ -79,10 +79,34 @@ def patch_lcm_list_c(path: Path, drv: str):
     print(f"[overlay] 已加入 lcm_driver_list: &{drv}")
 
 
+def disable_drvgen(kdir: Path, projects=("k80_bsp", "k80hd_bsp_fwv_512m")):
+    """让 MTK 的 DrvGen 在 prepare 阶段被跳过。
+
+    scripts/drvgen/drvgen.mk 里 DRVGEN_FILE_LIST 是否为空取决于
+    drivers/misc/mediatek/dws/<platform>/<project>.dws 是否存在，而 archprepare
+    又依赖它 —— 所以把 .dws 移走就能整体跳过 DrvGen。
+
+    跳过原因：仓库里这些 .dws 是旧版二进制格式（'MDRV' 头），DrvGen.py 只支持
+    新版 XML，回退分支在 Linux 上直接报 format error。K5 的 GPIO/EINT 表本来也
+    不同于 k80，正确的做法是后面用 K5 自己的配置写一份 cust.dtsi。
+    """
+    dws_dir = kdir / "drivers" / "misc" / "mediatek" / "dws" / "mt6580"
+    if not dws_dir.is_dir():
+        print("[overlay] 没找到 dws/mt6580，跳过 drvgen 处理")
+        return
+    for proj in projects:
+        f = dws_dir / f"{proj}.dws"
+        if f.exists():
+            f.rename(f.with_suffix(".dws.disabled"))
+            print(f"[overlay] 已禁用 drvgen 触发文件: {f.name}")
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("kernel_dir")
     ap.add_argument("--panel", default=DEFAULT_PANEL)
+    ap.add_argument("--keep-drvgen", action="store_true",
+                    help="保留板级 dws（只有换成 XML 格式的 dws 时才需要）")
     args = ap.parse_args()
 
     panel = args.panel
@@ -110,6 +134,10 @@ def main():
 
     patch_lcm_list_hdr(lcm_dir / "mt65xx_lcm_list.h", drv)
     patch_lcm_list_c(lcm_dir / "mt65xx_lcm_list.c", drv)
+
+    if not args.keep_drvgen:
+        disable_drvgen(kdir)
+
     print("[overlay] 完成")
 
 

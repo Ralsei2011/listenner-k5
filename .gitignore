@@ -31,3 +31,6 @@ hw_report.txt
 
 # 本地抓取的设备日志
 _dev/
+
+# CI 日志回抓
+ci_build.log
