@@ -1,0 +1,53 @@
+make[1]: Entering directory '/home/runner/work/_temp/kbuild/kernel/out'
+../scripts/gcc-version.sh: line 25: tc/bin/arm-linux-androideabi-gcc: No such file or directory
+../scripts/gcc-version.sh: line 26: tc/bin/arm-linux-androideabi-gcc: No such file or directory
+cat: write error: Broken pipe
+make[1]: tc/bin/arm-linux-androideabi-gcc: No such file or directory
+make[1]: tc/bin/arm-linux-androideabi-gcc: No such file or directory
+  GEN     ./Makefile
+scripts/kconfig/conf  --silentoldconfig Kconfig
+../scripts/gcc-version.sh: line 25: tc/bin/arm-linux-androideabi-gcc: No such file or directory
+../scripts/gcc-version.sh: line 26: tc/bin/arm-linux-androideabi-gcc: No such file or directory
+cat: write error: Broken pipe
+make[1]: tc/bin/arm-linux-androideabi-gcc: No such file or directory
+for i in ../arch/arm/boot/dts/k80_bsp.dts; do \
+	base_prj=`grep -m 1 '#include [<\"].*\/cust\.dtsi[>\"]' $i | sed 's/#include [<"]//g'\
+       	| sed 's/\/cust\.dtsi[>"]//g' | sed 's/\/\*//g' | sed 's/\*\///g' | sed 's/ //g'`\
+	prj_path=./arch/arm/boot/dts/$base_prj ;\
+	dws_path=../drivers/misc/mediatek/dws/mt6580/$base_prj.dws ;\
+	if [ -f $dws_path ] ; then \
+		mkdir -p $prj_path ;\
+		 ../tools/dct/DrvGen.py $dws_path $prj_path $prj_path cust_dtsi;\
+	fi \
+done
+make[1]: tc/bin/arm-linux-androideabi-gcc: No such file or directory
+for i in ../arch/arm/boot/dts/k80_bsp.dts; do \
+	base_prj=`grep -m 1 '#include [<\"].*\/cust\.dtsi[>\"]' $i | sed 's/#include [<"]//g'\
+       	| sed 's/\/cust\.dtsi[>"]//g' | sed 's/\/\*//g' | sed 's/\*\///g' | sed 's/ //g'`\
+	prj_path=./arch/arm/boot/dts/$base_prj ;\
+	dws_path=../drivers/misc/mediatek/dws/mt6580/$base_prj.dws ;\
+	if [ -f $dws_path ] ; then \
+		mkdir -p $prj_path ;\
+		 ../tools/dct/DrvGen.py $dws_path $prj_path $prj_path cust_dtsi;\
+	fi \
+done
+make[1]: tc/bin/arm-linux-androideabi-gcc: No such file or directory
+make[1]: tc/bin/arm-linux-androideabi-gcc: No such file or directory
+  CHK     include/config/kernel.release
+  UPD     include/config/kernel.release
+make[1]: tc/bin/arm-linux-androideabi-gcc: No such file or directory
+Cannot use CONFIG_CC_STACKPROTECTOR_STRONG: -fstack-protector-strong not supported by compiler
+make[1]: *** [/home/runner/work/_temp/kbuild/kernel/Makefile:1182: prepare-compiler-check] Error 1
+make[1]: *** Waiting for unfinished jobs....
+  File "/home/runner/work/_temp/kbuild/kernel/out/../tools/dct/DrvGen.py", line 45
+    print '''
+    ^^^^^^^^^
+SyntaxError: Missing parentheses in call to 'print'. Did you mean print(...)?
+  File "/home/runner/work/_temp/kbuild/kernel/out/../tools/dct/DrvGen.py", line 45
+    print '''
+    ^^^^^^^^^
+SyntaxError: Missing parentheses in call to 'print'. Did you mean print(...)?
+make[1]: *** [../scripts/drvgen/drvgen.mk:62: arch/arm/boot/dts/k80_bsp.dtb] Error 1
+make[1]: *** [../scripts/drvgen/drvgen.mk:62: arch/arm/boot/dts/k80_bsp/cust.dtsi] Error 1
+make[1]: Leaving directory '/home/runner/work/_temp/kbuild/kernel/out'
+make: *** [Makefile:152: sub-make] Error 2
