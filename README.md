@@ -19,6 +19,25 @@
 
 备份来源：`D:\img\Listennerk5\backup\GeekFlashTool_Readback_20261212200114041`
 
+## 硬件指纹（实测，ADB + lk.img 双重确认）
+
+| 部件 | 型号 | 证据 |
+|---|---|---|
+| 屏 | **Sitronix ST7701S / BOE IPS / 480×640 / DSI0** | lk.img 内 LCM 名 `st7701s_wvga_boeips24`；fb0 `U:480x640p-0` |
+| 触摸 | **FocalTech FTS（ft6x06，chip_id=0x64），i2c-1 @0x38，驱动名 `FT`** | last_kmsg `FTS Touch Panel Device Probe PASS` / `/sys/bus/i2c/drivers/FT/1-0038` |
+| 音频功放 | **Awinic AW87xxx**（i2c） | last_kmsg `aw87xxx_i2c_probe` / `/sys/bus/i2c/drivers/aw87xxx_pa` |
+| 相机 | kd_camera_hw + DW9714AF / FM50AF（VCM） | `/sys/bus/i2c/drivers/` |
+| 触摸分辨率 | 480×640 | last_kmsg `TPD_RES_X = 480, TPD_RES_Y = 640` |
+| 子 PMIC | MT6311 | lk.img `update_mt6311_chip_id` |
+| 内核 | 3.10.72，gcc 4.8，构建于 2026-08-13 | `/proc/version` |
+
+移植缺件（候选内核树里都没有，需自行补）：`st7701s` LCM 驱动、`aw87xxx` 功放驱动、机型配置。
+
+## 三级目标
+
+不采用 Android Go。目标为 **8.1/9 Treble vendor 打底 + `arm-aonly`（32 位 binder）GSI**，
+上层 GSI 用 Android 10/11 的 `*-arm-aonly-*` 变体（MT6580 有大量实刷成功的先例）。
+
 ## 目录
 
 ```
