@@ -72,15 +72,10 @@ def main():
         "kernel_init/free_initmem",
         applied,
     )
-    # mark_readonly() 内部同样是 stop_machine(__mark_rodata_ro)，
-    # 和 fix_kernmem_perms 一个毛病，这里一并跳过。
-    src = rep(
-        src,
-        "\tmark_readonly();\n",
-        "\t/* K5: 跳过 mark_readonly()，内部也是 stop_machine */\n",
-        "kernel_init/skip mark_readonly",
-        applied,
-    )
+    # mark_readonly() 内部同样会走 stop_machine(__mark_rodata_ro)，但调用点
+    # 不能删 —— 删了 mark_readonly 就成了"定义未使用"，在 -Werror 下直接编不过
+    # （实测 v13 构建挂在 init/main.c:950 unused-function）。所以保留调用，
+    # 改成把 mark_rodata_ro() 的实现掏空（见下面 arm/mm/init.c 部分）。
 
     # 3) console open 之后
     src = rep(
@@ -186,6 +181,20 @@ def main():
             "\tfix_kernmem_perms();\n",
             "\t/* K5: 跳过 fix_kernmem_perms()，内部 stop_machine 在 K5 上永久挂住 */\n",
             "arm/mm/init.c 跳过 fix_kernmem_perms",
+            applied2,
+        )
+        # mark_rodata_ro 同样只保留函数、不做事（调用点不动，避免 unused 告警）
+        s2 = rep(
+            s2,
+            "void mark_rodata_ro(void)\n"
+            "{\n"
+            "\tstop_machine(__mark_rodata_ro, NULL, NULL);\n"
+            "}\n",
+            "void mark_rodata_ro(void)\n"
+            "{\n"
+            f"\tpr_emerg(\"{MARK}2: 跳过 mark_rodata_ro 的 stop_machine\\n\");\n"
+            "}\n",
+            "arm/mm/init.c 掏空 mark_rodata_ro",
             applied2,
         )
         p2.write_text(s2, encoding="utf-8")
