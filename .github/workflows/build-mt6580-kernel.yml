@@ -235,6 +235,11 @@ jobs:
             fdtget out/arch/arm/boot/dts/k5_bsp.dtb /aliases serial0 2>&1 || true
             fdtget out/arch/arm/boot/dts/k5_bsp.dtb /serial@11005000 compatible 2>&1 || true
             fdtget out/arch/arm/boot/dts/k5_bsp.dtb /serial@11005000 status 2>&1 || true
+            # 真正会被 MTK_SERIAL 驱动接管的那个节点（ttyMT0），必须 disabled
+            echo -n "AP_UART0 status = "
+            fdtget out/arch/arm/boot/dts/k5_bsp.dtb '/bus/AP_UART0@0x11005000' status 2>&1 || echo "NOT FOUND"
+            echo -n "AP_UART1 status = "
+            fdtget out/arch/arm/boot/dts/k5_bsp.dtb '/bus/AP_UART1@0x11006000' status 2>&1 || echo "NOT FOUND"
             echo "===== dtb 完整性校验 ====="
           } >> build.log
 
@@ -260,7 +265,7 @@ jobs:
                   else:
                       print("  OK 体积符合完整设备树特征（含 SoC 描述）")
                   # bootargs / stdout-path 必须真的编进 dtb，否则刷上去还是瞎的
-                  for needle in (b"console=ttyS0,921600n8", b"bootopt=64S3",
+                  for needle in (b"bootopt=64S3",
                                  b"earlycon=uart8250,mmio32,0x11005000", b"keep_bootcon",
                                  b"atag,videolfb-fb_base"):
                       if needle in b:
@@ -276,7 +281,14 @@ jobs:
                       if bad in b:
                           print("  !! 致命：dtb 里出现 " + bad.decode() + " —— 分频会被算成 0")
                           ok = False
-                  print("  OK earlycon / stdout-path 均未指定波特率")
+                  # 任何真实 console 绑定都会在 ttyMT0/ttyS0 上重写波特率，把内核
+                  # 写死在 uart_console_write 里等发送完成（实测 1.33s 卡死，30s 后
+                  # 看门狗复位）。诊断期只要 earlycon，console= 一个都不许有。
+                  for bad in (b"console=ttyS0", b"console=ttyMT"):
+                      if bad in b:
+                          print("  !! 致命：dtb bootargs 里出现 " + bad.decode() + " —— 会卡死")
+                          ok = False
+                  print("  OK 未绑定任何真实 console，只有 earlycon")
                   # fb 基址必须是 LK 实际给出的 0x9FB00000（串口日志实测），
                   # 写错会让内核在可用内存里画图，直接踩坏内核自己。
                   # DTB 里的 cell 是大端：0x9FB00000 -> 9f b0 00 00
@@ -306,6 +318,10 @@ jobs:
           PY
 
           grep -q "RESULT: PASS" build.log || { echo "设备树校验失败"; tail -5 build.log; exit 1; }
+          # 硬门槛：AP_UART0 必须是 disabled，否则 ttyMT0 会被 MTK_SERIAL 注册，
+          # LK cmdline 里的 console=ttyMT0 一绑上去内核就卡死（实测 1.33s）。
+          grep -q "AP_UART0 status = disabled" build.log || {
+            echo "AP_UART0 没关掉，ttyMT0 会把 console 卡死，拒绝出包"; exit 1; }
 
       - name: 10. 打包 boot.img（新内核 + 原厂 ramdisk）
         run: |

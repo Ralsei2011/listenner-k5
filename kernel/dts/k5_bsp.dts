@@ -71,7 +71,7 @@
 	 * 而且 init_port 还会把 FCR 清零、MCR 改成 0x3。
 	 * LK 早就在 921600 上了（LOG_COM BAUD: 921600），内核一个字都别动。
 	 */
-	bootargs = "console=ttyS0,921600n8 earlycon=uart8250,mmio32,0x11005000 keep_bootcon ignore_loglevel disable_uart=2 loglevel=8 root=/dev/ram bootopt=64S3,32S1,32S1";
+	bootargs = "earlycon=uart8250,mmio32,0x11005000 keep_bootcon ignore_loglevel loglevel=8 root=/dev/ram bootopt=64S3,32S1,32S1";
 
 	/*
 	 * DT 的 stdout-path 留着做双保险，但同样不能带 ":921600n8" ——
@@ -117,20 +117,9 @@
 	};
 
 	/*
-	 * 2026-12-13 第二轮：这里故意 disabled，不给 8250 驱动 probe 的机会。
-	 *
-	 * 原因：8250_mtk 的 set_termios 会按 port->uartclk 重算分频
-	 * （>576000 时 quot = ceil(uartclk / (256*baud))，再写 HIGHS 寄存器），
-	 * 而 uartclk 来自 clk_get_rate(devm_clk_get("baud")) —— 这棵树是
-	 * CONFIG_MTK_CLKMGR 老时钟框架（没有 COMMON_CLK），clk_get_rate 很
-	 * 可能拿不到真实频率甚至返回 0。一旦驱动把 console 抢过去，就会在
-	 * LK 已经配好的 921600 上再写一遍分频，把输出变成乱码 —— 这正是
-	 * 上一版 earlycon 带波特率时踩的同一个坑。
-	 *
-	 * earlycon 只需要 reg + compatible，完全不看 status，也不需要时钟，
-	 * 所以关掉节点后早期日志照样能一字不差地打出来，而且没有任何驱动
-	 * 会来改 UART 寄存器。等确认内核能过 early boot，再单独解决
-	 * ttyMT/ttyS 的时钟问题（那时可以走 adb，不需要串口）。
+	 * 这里是自建的同地址节点（别名 serial0 指向它），保持 disabled。
+	 * 真正要关的是 SoC 设备树里那个自带的 AP_UART0@0x11005000 —— 见文件
+	 * 末尾的按路径覆盖。
 	 */
 	uart0: serial@11005000 {
 		compatible = "mediatek,mt6580-uart", "mediatek,mt6577-uart";
@@ -678,3 +667,42 @@
  * 所以这里不再引用全局 GPIO 表。
  */
 /*End of this file, DO NOT ADD ANYTHING HERE*/
+
+/*
+ * ============================================================================
+ * 关掉 SoC 自带的那两个 UART 节点（最后执行，确保生效）
+ * ----------------------------------------------------------------------------
+ * 2026-12-13 第三次刷机实测（串口全量日志，8 个启动周期完全一致）：
+ *
+ *   [    1.321460] 11005000.AP_UART0: ttyMT0 at MMIO 0x11005000
+ *                  (irq = 76, base_baud = 1625000) is a MTK UART
+ *   <一串 0x80 乱码> → 静默约 30 秒 → 看门狗复位 → 重新进 preloader
+ *
+ * 卡死点就在这一行之后。原因不是 8250，而是 mt6580.dts 里自带的：
+ *
+ *   AP_UART0@0x11005000 {
+ *           cell-index = <0>;
+ *           skip_pinmux_clk = <1>;
+ *           compatible = "mediatek,AP_UART0";
+ *           reg = <0x11005000 0x1000>;
+ *           interrupts = <0 44 0x8>;
+ *   };
+ *
+ * compatible 是 MTK 私有的 "mediatek,AP_UART0"，由 CONFIG_MTK_SERIAL 那个
+ * 老驱动接管，注册成 ttyMT0。而 LK 的 cmdline 结尾还带着 console=ttyMT0
+ * （我们用 CMDLINE_EXTEND，所以它被追加进来了），于是 console 一绑上去，
+ * 第一次写就卡在等发送完成，永远不回 —— 之前我加的 serial@11005000 是
+ * 另一个节点（名字不同），status=disabled 对它无效，所以上一版白改。
+ *
+ * 这里按路径精确覆盖，让 of_platform_populate 直接跳过它，ttyMT0 不会注册，
+ * console=ttyMT0 无处可绑（printk 会忽略），早期日志全程由 earlycon 输出。
+ * earlycon 只需要 reg + compatible，不看 status，也不碰时钟。
+ * ============================================================================
+ */
+&{/bus/AP_UART0@0x11005000} {
+	status = "disabled";
+};
+
+&{/bus/AP_UART1@0x11006000} {
+	status = "disabled";
+};
