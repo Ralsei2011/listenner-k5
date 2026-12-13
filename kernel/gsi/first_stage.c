@@ -60,9 +60,41 @@ static long slen(const char *s)
 	return n;
 }
 
+static long g_out = -1;   /* 输出 fd：优先 /dev/console，退而求其次 /dev/kmsg */
+
+static void out_open(void)
+{
+	long fd;
+
+	/* 1) 真控制台。devtmpfs 已经挂上的话内核会自己建好 /dev/console */
+	fd = sys5(SYS_open, (long)"/dev/console", 2 /*O_RDWR*/, 0, 0, 0);
+	if (fd < 0)
+		fd = sys5(SYS_open, (long)"/dev/ttyS0", 2, 0, 0, 0);
+	if (fd < 0)
+		fd = sys5(SYS_open, (long)"/dev/ttyMT0", 2, 0, 0, 0);
+
+	if (fd >= 0) {
+		sys5(SYS_dup2, fd, 0, 0, 0, 0);
+		sys5(SYS_dup2, fd, 1, 0, 0, 0);
+		sys5(SYS_dup2, fd, 2, 0, 0, 0);
+		g_out = 1;
+		return;
+	}
+
+	/* 2) 兜底：写 /dev/kmsg。这条路上的内容会以 <N> 前缀进内核日志，
+	 *    因为 cmdline 有 ignore_loglevel，所以一定会打到串口上。
+	 *    这一步是为了避免"控制台没建好 → 一个字都看不到 → 全靠猜"。 */
+	fd = sys5(SYS_open, (long)"/dev/kmsg", 1 /*O_WRONLY*/, 0, 0, 0);
+	if (fd < 0)
+		fd = sys5(SYS_open, (long)"/dev/kmsg", 2, 0, 0, 0);
+	g_out = fd;
+}
+
 static void puts_(const char *s)
 {
-	sys5(SYS_write, 1, (long)s, slen(s), 0, 0);
+	if (g_out < 0)
+		return;
+	sys5(SYS_write, g_out, (long)s, slen(s), 0, 0);
 }
 
 static void puthex(u32 v)
@@ -112,22 +144,22 @@ static void mknod_(const char *p, u32 mode, u32 dev)
 
 void _start(void)
 {
-	/* 1. 先把 /dev 和控制台建起来，再干别的 —— 顺序很重要：
-	 *    fd 1 在控制台打开之前是无效的，早打印等于白打印。 */
+	/* 1. 先把 /dev 和控制台弄起来，再干别的。
+	 *    优先 devtmpfs：内核会把 /dev/console、/dev/null、/dev/ttyS0 都建好，
+	 *    不用我们猜设备号。挂不上再退回 tmpfs + mknod。 */
 	mkdir_("/dev");
-	try_mount("tmpfs", "/dev", "tmpfs", 0, "mode=0755");
-	mknod_("/dev/console", 020600, (5u << 8) | 1u);
-	mknod_("/dev/null", 020666, (1u << 8) | 3u);
-	long fd = sys5(SYS_open, (long)"/dev/console", 2 /*O_RDWR*/, 0, 0, 0);
-	if (fd >= 0) {
-		sys5(SYS_dup2, fd, 0, 0, 0, 0);
-		sys5(SYS_dup2, fd, 1, 0, 0, 0);
-		sys5(SYS_dup2, fd, 2, 0, 0, 0);
-		if (fd > 2)
-			sys5(SYS_close, fd, 0, 0, 0, 0);
+	if (sys5(SYS_mount, (long)"devtmpfs", (long)"/dev", (long)"devtmpfs",
+		 (long)0, (long)"") < 0) {
+		try_mount("tmpfs", "/dev", "tmpfs", 0, "mode=0755");
+		mknod_("/dev/console", 020600, (5u << 8) | 1u);
+		mknod_("/dev/null", 020666, (1u << 8) | 3u);
 	}
+	out_open();
 
 	puts_("[k5fs] first-stage init 启动（静态，无 libc）\n");
+	puts_("[k5fs] 输出通道 fd=");
+	puthex((u32)g_out);
+	puts_("\n");
 
 	/* 2. 其余基础文件系统 */
 	mkdir_("/dev/pts");
@@ -160,10 +192,13 @@ void _start(void)
 	static char *argv[] = { a0, a1, 0 };
 	static char *envp[] = { e0, e1, e2, 0 };
 
-	sys5(SYS_execve, (long)a0, (long)argv, (long)envp, 0, 0);
+	long r = sys5(SYS_execve, (long)a0, (long)argv, (long)envp, 0, 0);
 
-	/* execve 都失败了，只剩重启这一条路 */
-	puts_("[k5fs] exec /system/bin/init 失败，稍后重启\n");
+	/* execve 都失败了，只剩重启这一条路。把 errno 打出来：
+	 * -2=ENOENT（解释器或文件不存在） -8=ENOEXEC（格式不对） -13=EACCES */
+	puts_("[k5fs] exec /system/bin/init 失败 err=");
+	puthex((u32)(-r));
+	puts_("，稍后重启\n");
 	for (volatile u32 i = 0; i < 200000000u; i++)
 		;
 	sys5(SYS_reboot, 0xfee1dead, 672274793, 0x1234567, 0, 0);
