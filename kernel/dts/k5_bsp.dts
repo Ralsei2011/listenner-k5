@@ -46,23 +46,40 @@
 	 *     不依赖 8250 probe 成功，也不依赖 ttyS 的序号对不对
 	 *   - bootopt=64S3,32S1,32S1 ：原厂 LK 的 cmdline 只有这一项，MTK 的
 	 *     mtk_boot_common 要靠它选 CPU/电压表，丢了会挂
+	 *
+	 * 2026-12-13 用 CH340 抓到了原厂 LK 的完整日志（921600 8N1 完全正常），
+	 * 因此下面这几项都是有实测依据的，不再是推测：
+	 *   - earlycon 不再用裸 "earlycon"（要靠 DT stdout-path 触发，
+	 *     万一 of 那步有偏差就全静默），直接写死 8250 的 mmio32 基址。
+	 *     端口已确认：LK 打日志的 ttyMT0 就是 AP_UART0 @ 0x11005000
+	 *     （mt6580.dts 里 cell-index=0、irq 44，与 ttyMT0 对得上）。
+	 *     earlycon 只写 THR、不碰时钟也不重算分频，LK 已经把 921600 配好了。
+	 *   - keep_bootcon：真串口控制台（ttyS0）probe 失败时也保住输出；
+	 *     probe 成功时会短暂重复几行，可以接受。
+	 *   - disable_uart=2：这个数字是 MTK 的 printk_disable_uart 约定，
+	 *     2 = "永远不关 UART 打印"。LK 的 cmdline 里带着
+	 *     printk.disable_uart=1（名字不同、本树不解析，但保险起见压住）。
+	 *   - ignore_loglevel：不管 loglevel 怎么设，全都打出来。
 	 */
-	bootargs = "console=ttyS0,921600n8 earlycon loglevel=8 root=/dev/ram bootopt=64S3,32S1,32S1";
+	bootargs = "console=ttyS0,921600n8 earlycon=uart8250,mmio32,0x11005000,921600n8 keep_bootcon ignore_loglevel disable_uart=2 loglevel=8 root=/dev/ram bootopt=64S3,32S1,32S1";
 
 	/*
-	 * 早期控制台的端口靠 stdout-path 找，格式 <alias>:<波特率><校验><位>。
-	 * 用裸 earlycon 而不是 earlycon=mtk8250,0x11005000,... —— 4.9 的
-	 * setup_earlycon() 走名字匹配时不带 membase，8250_mtk 的 early setup
-	 * 会直接返回 -ENODEV。
+	 * DT 的 stdout-path 留着做双保险（4.9 这棵树确实实现了
+	 * early_init_dt_scan_chosen_stdout），但即使它失效，上面显式的
+	 * earlycon= 也已经把早期控制台拉起来了。
 	 */
 	stdout-path = "serial0:921600n8";
 
-	/* fpga may has no lk, we need to specify display info here */
-	/* fb buffer is reserved using this dts by memory node above */
-	atag,videolfb-fb_base = <0x9D800000>;
+	/*
+	 * 显示参数。这三个值必须和 LK 实测一致，否则内核会跑到别的地方画图：
+	 *   LK 日志：videolfb - fb_base = 0x9fb00000 / vram = 5242880
+	 *            mblock[0] 0x80000000 + 0x1fb00000 = 0x9fb00000（正好接上）
+	 *   之前写的 0x9D800000/4MB 是猜的，落点还在可用内存中间，会踩内核。
+	 */
+	atag,videolfb-fb_base = <0x9FB00000>;
 	atag,videolfb-islcmfound = <1>;
-	atag,videolfb-fps= <6000>;
-	atag,videolfb-vramSize= <0x00400000>;
+	atag,videolfb-fps= <0x1DA3>;
+	atag,videolfb-vramSize= <0x00500000>;
 	atag,videolfb-lcmname= "st7701s_wvga_boeips24";
 };
 

@@ -128,7 +128,16 @@ jobs:
               -d DEBUG_INFO -e CONFIG_MTK_LCM \
               -e CONFIG_BUILD_ARM_APPENDED_DTB_IMAGE \
               -e CONFIG_ARM_APPENDED_DTB \
-              -e CONFIG_ARM_ATAG_DTB_COMPAT
+              -e CONFIG_ARM_ATAG_DTB_COMPAT \
+              -e CONFIG_ARM_ATAG_DTB_COMPAT_CMDLINE_EXTEND \
+              -d CONFIG_ARM_ATAG_DTB_COMPAT_CMDLINE_FROM_BOOTLOADER
+            # ↑ 这一行是整件事情的关键。ARM_ATAG_DTB_COMPAT 下面是个三选一的
+            #   choice，默认值是 CMDLINE_FROM_BOOTLOADER —— 也就是 LK 传来的
+            #   ATAG cmdline 会**整体覆盖** dts 里的 bootargs。K5 的 LK 传的是
+            #   "console=ttyMT0,921600n1 ... printk.disable_uart=1"（已用串口实测
+            #   抓到），一旦覆盖，我们写的 console=ttyS0 和 earlycon 全部消失，
+            #   刷进去就是一片安静 —— 跟原厂内核一模一样。必须选 EXTEND，
+            #   dts 的 bootargs 才会保留、LK 的参数追加在后面。
             # 串口控制台。k80 的 defconfig 里 8250 一个都没开（只有 MTK 自己的
             # CONFIG_MTK_SERIAL），板级 dts 也没 enable uart0，内建 CMDLINE 还指向
             # ttyMT3 —— 这版内核就算 boot 起来，UART 上也一个字都不会有。
@@ -151,7 +160,7 @@ jobs:
           # 配置写进 build.log 一起回传，否则 node 上只能看到 make 的输出
           {
             echo "===== 关键配置 ====="
-            grep -E 'CONFIG_CUSTOM_KERNEL_LCM|CONFIG_LCM_(WIDTH|HEIGHT)|CONFIG_MTK_PLATFORM|CONFIG_MTK_LCM=|CONFIG_BUILD_ARM_APPENDED_DTB|CONFIG_ARM_APPENDED_DTB|CONFIG_ARM_ATAG_DTB_COMPAT|CONFIG_MTK_DTBO|CONFIG_ARCH_MTK_PROJECT|CONFIG_TOUCHSCREEN_MTK_(FOCALTECH_TS|GT1151)|CONFIG_SERIAL_(8250|CORE|EARLYCON)|CONFIG_CMDLINE' \
+            grep -E 'CONFIG_CUSTOM_KERNEL_LCM|CONFIG_LCM_(WIDTH|HEIGHT)|CONFIG_MTK_PLATFORM|CONFIG_MTK_LCM=|CONFIG_BUILD_ARM_APPENDED_DTB|CONFIG_ARM_APPENDED_DTB|CONFIG_ARM_ATAG_DTB_COMPAT|CONFIG_ARM_ATAG_DTB_COMPAT_CMDLINE_|CONFIG_MTK_DTBO|CONFIG_ARCH_MTK_PROJECT|CONFIG_TOUCHSCREEN_MTK_(FOCALTECH_TS|GT1151)|CONFIG_SERIAL_(8250|CORE|EARLYCON)|CONFIG_CMDLINE' \
               out/.config || echo "(无匹配)"
             echo "===== autoconf 里的 DTBO 宏 ====="
             if [ -f include/generated/autoconf.h ]; then
@@ -178,6 +187,13 @@ jobs:
           if ! grep -q '^CONFIG_CUSTOM_KERNEL_LCM="st7701s_wvga_boeips24"' out/.config; then
             echo "::error::CONFIG_CUSTOM_KERNEL_LCM 未指向 K5 面板"
             grep -E 'CONFIG_CUSTOM_KERNEL_LCM' out/.config || true
+            exit 1
+          fi
+          # 最关键的一条：cmdline 必须是 EXTEND 模式，否则 dts 的 bootargs 被
+          # LK 的 ATAG cmdline 整体顶掉，console=ttyS0 / earlycon 全部失效。
+          if ! grep -q '^CONFIG_ARM_ATAG_DTB_COMPAT_CMDLINE_EXTEND=y' out/.config; then
+            echo "::error::cmdline 不是 EXTEND 模式，dts 的 bootargs 会被 LK 覆盖，串口必然全静默"
+            grep -E 'CONFIG_ARM_(ATAG|APPENDED)' out/.config || true
             exit 1
           fi
           # 串口：8250 + console 必须在，否则 UART 上不会有任何输出，
@@ -244,12 +260,22 @@ jobs:
                   else:
                       print("  OK 体积符合完整设备树特征（含 SoC 描述）")
                   # bootargs / stdout-path 必须真的编进 dtb，否则刷上去还是瞎的
-                  for needle in (b"console=ttyS0,921600n8", b"serial0:921600n8", b"bootopt=64S3"):
+                  for needle in (b"console=ttyS0,921600n8", b"serial0:921600n8", b"bootopt=64S3",
+                                 b"earlycon=uart8250,mmio32,0x11005000", b"keep_bootcon",
+                                 b"atag,videolfb-fb_base"):
                       if needle in b:
                           print("  bootargs 含 " + needle.decode())
                       else:
                           print("  !! dtb 里没有 " + needle.decode())
                           ok = False
+                  # fb 基址必须是 LK 实际给出的 0x9FB00000（串口日志实测），
+                  # 写错会让内核在可用内存里画图，直接踩坏内核自己。
+                  # DTB 里的 cell 是大端：0x9FB00000 -> 9f b0 00 00
+                  if b"\x9f\xb0\x00\x00" in b:
+                      print("  OK videolfb-fb_base 已按 0x9FB00000 写入")
+                  else:
+                      print("  !! dtb 里没找到 0x9FB00000，fb 基址可能还是错的")
+                      ok = False
           else:
               print("k5_bsp.dtb 不存在"); ok = False
 
