@@ -122,9 +122,72 @@ def main():
     )
 
     path.write_text(src, encoding="utf-8")
-    print(f"[dbg] 本次打了 {len(applied)}/8 个标记: {', '.join(applied)}")
-    if len(applied) < 6:
-        print("[dbg] !! 标记太少，源码版本可能不对，宁可不编也别产出误导的日志")
+
+    # ================= 第二轮：free_initmem 内部 =================
+    # v10 实测已经确认卡在 free_initmem()：'freeing initmem' 之后就没有
+    # 'initmem freed, mark_readonly' 了。这个函数里只有四步，继续往下切。
+    applied2 = []
+    p2 = kdir / "arch" / "arm" / "mm" / "init.c"
+    if p2.is_file():
+        s2 = p2.read_text(encoding="utf-8", errors="replace")
+        s2 = rep(
+            s2,
+            "void free_initmem(void)\n"
+            "{\n"
+            "\tfix_kernmem_perms();\n"
+            "\tfree_tcmmem();\n"
+            "\n"
+            "\tpoison_init_mem(__init_begin, __init_end - __init_begin);\n"
+            "\tif (!machine_is_integrator() && !machine_is_cintegrator())\n"
+            "\t\tfree_initmem_default(-1);\n"
+            "}\n",
+            "void free_initmem(void)\n"
+            "{\n"
+            f"\tpr_emerg(\"{MARK}2: fix_kernmem_perms\\n\");\n"
+            "\tfix_kernmem_perms();\n"
+            f"\tpr_emerg(\"{MARK}2: free_tcmmem\\n\");\n"
+            "\tfree_tcmmem();\n"
+            f"\tpr_emerg(\"{MARK}2: poison_init_mem %lx..%lx\\n\",\n"
+            "\t\t (unsigned long)__init_begin, (unsigned long)__init_end);\n"
+            "\tpoison_init_mem(__init_begin, __init_end - __init_begin);\n"
+            f"\tpr_emerg(\"{MARK}2: free_initmem_default\\n\");\n"
+            "\tif (!machine_is_integrator() && !machine_is_cintegrator())\n"
+            "\t\tfree_initmem_default(-1);\n"
+            f"\tpr_emerg(\"{MARK}2: free_initmem done\\n\");\n"
+            "}\n",
+            "arm/mm/init.c free_initmem",
+            applied2,
+        )
+        p2.write_text(s2, encoding="utf-8")
+    else:
+        print("[dbg] !! 没有 arch/arm/mm/init.c:", p2)
+
+    # free_reserved_area 的实际区间（如果 end 算错，这里会直接看出来）
+    applied3 = []
+    p3 = kdir / "mm" / "page_alloc.c"
+    if p3.is_file():
+        s3 = p3.read_text(encoding="utf-8", errors="replace")
+        s3 = rep(
+            s3,
+            "\tstart = (void *)PAGE_ALIGN((unsigned long)start);\n"
+            "\tend = (void *)((unsigned long)end & PAGE_MASK);\n",
+            "\tstart = (void *)PAGE_ALIGN((unsigned long)start);\n"
+            "\tend = (void *)((unsigned long)end & PAGE_MASK);\n"
+            f"\tpr_emerg(\"{MARK}2: free_reserved_area %s %lx..%lx (%lu pages)\\n\",\n"
+            "\t\t s ? s : \"?\", (unsigned long)start, (unsigned long)end,\n"
+            "\t\t ((unsigned long)end - (unsigned long)start) >> PAGE_SHIFT);\n",
+            "mm/page_alloc.c free_reserved_area",
+            applied3,
+        )
+        p3.write_text(s3, encoding="utf-8")
+    else:
+        print("[dbg] !! 没有 mm/page_alloc.c:", p3)
+
+    total = len(applied) + len(applied2) + len(applied3)
+    print(f"[dbg] 本次打了 {len(applied)}+{len(applied2)}+{len(applied3)} 个标记"
+          f"（init/main.c + arm/mm/init.c + mm/page_alloc.c）")
+    if len(applied) < 6 or not applied2 or not applied3:
+        print("[dbg] !! 标记不全，源码版本可能不对，宁可不编也别产出误导的日志")
         return 1
     return 0
 
