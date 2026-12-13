@@ -109,10 +109,33 @@ jobs:
             "${{ inputs.kernel_repo || 'https://github.com/mrsnailo/android_kernel_mediatek_k80' }}" kernel
           du -sh kernel
 
-      - name: 7. 挂入 K5 面板驱动
+      - name: 7. 挂入 K5 面板驱动 / 设备树，并按真实 ramdisk 大小写 initrd 区间
         run: |
           python3 scripts/apply_overlay.py "$WORK/kernel" \
             --panel "${{ inputs.panel || 'st7701s_wvga_boeips24' }}"
+          # LK 每次启动都把 ramdisk 放在 0x84000000（它自己会打印
+          # "ramdisk @ 0x84000000 (842232)"），但内核认的是设备树里
+          # linux,initrd-start/end 的**精确**区间：4.9 的 gunzip 解完 gzip 流
+          # 之后会检查 in == in_end，多一个字节就报
+          #   "rootfs image is not initramfs (junk in compressed archive)"
+          # 于是 initramfs 解不开、落到 /dev/ram 又挂不上，直接 panic。
+          # 所以这里按真实 ramdisk 大小算出 end 再写进 dts。
+          RAMDISK_URL="${{ inputs.ramdisk_url }}"
+          if [ -z "$RAMDISK_URL" ]; then
+            RAMDISK_URL="https://github.com/Ralsei2011/listenner-k5/releases/download/k5-assets/k5_ramdisk.img"
+          fi
+          wget -q -O "$WORK/ramdisk.img" "$RAMDISK_URL" \
+            || { echo "ramdisk 下载失败: $RAMDISK_URL"; exit 1; }
+          RS=$(stat -c%s "$WORK/ramdisk.img")
+          END=$(printf '0x%X' $((0x84000000 + RS)))
+          DTS="$WORK/kernel/arch/arm/boot/dts/k5_bsp.dts"
+          sed -i "s|linux,initrd-end = <0x[0-9A-Fa-f]*>;|linux,initrd-end = <$END>;|" "$DTS"
+          grep -n "linux,initrd" "$DTS"
+          if ! grep -q "linux,initrd-end = <$END>;" "$DTS"; then
+            echo "::error::initrd-end 没有按 ramdisk 大小($RS)写成 $END"
+            exit 1
+          fi
+          echo "[ci] ramdisk=$RS 字节 → initrd = 0x84000000..$END"
 
       - name: 8. 配置内核
         run: |
@@ -366,11 +389,13 @@ jobs:
           wget -q -O ramdisk.img "$RAMDISK_URL" || { echo "ramdisk 下载失败: $RAMDISK_URL"; exit 1; }
           RSIZE=$(stat -c%s ramdisk.img)
           echo "ramdisk: $RSIZE bytes, magic=$(head -c2 ramdisk.img | xxd -p)"
-          # 设备树里把 initrd 声明成 [0x84000000, 0x84100000) 共 1MiB。
-          # 一旦换更大的 ramdisk（比如以后换成 GSI 的），这里必须同步放大 end，
-          # 否则内核会只解出一半内容 —— 直接拦住，别让半截 ramdisk 刷进去。
-          if [ "$RSIZE" -gt 1048576 ]; then
-            echo "::error::ramdisk ${RSIZE} 字节 > 1MiB，请同步修改 k5_bsp.dts 里的 linux,initrd-end"
+          # 设备树里的 initrd 区间在第 7 步按同一个 ramdisk 大小算好了，
+          # 这里只核对一遍，防止第 7 步和这里用的 ramdisk 不是同一个。
+          EXPECT_END=$(printf '0x%X' $((0x84000000 + RSIZE)))
+          if grep -q "linux,initrd-end = <$EXPECT_END>;" "$WORK/kernel/arch/arm/boot/dts/k5_bsp.dts"; then
+            echo "[ci] initrd 区间与 ramdisk 大小一致：0x84000000..$EXPECT_END"
+          else
+            echo "::error::initrd-end 与 ramdisk($RSIZE 字节) 不一致，解包会报 junk"
             exit 1
           fi
           KERNEL=$(ls out/arch/arm/boot/zImage-dtb 2>/dev/null || echo out/arch/arm/boot/zImage)

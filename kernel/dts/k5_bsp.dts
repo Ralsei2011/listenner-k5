@@ -85,13 +85,17 @@
 	 *
 	 * 这里直接写死，让内核绕过 ATAG 自己接手这段内存：
 	 *   start = 0x84000000（LK 的 ramdisk 加载地址）
-	 *   end   = 0x84100000（= start + 1MiB，原厂 ramdisk 只有 842232 字节，
-	 *                       留足余量；CI 里有硬校验，ramdisk 超过 1MiB 直接失败）
+	 *   end   = start + ramdisk 的实际字节数（原厂 842232 → 0x840CD9F8）
+	 * ！！end 必须是精确值。4.9 的 gunzip 解完 gzip 流会检查 in == in_end，
+	 * 多一个字节就报 "rootfs image is not initramfs (junk in compressed
+	 * archive); looks like an initrd"，然后 initramfs 解不开、/dev/ram 也是空的，
+	 * 必然 panic。所以 CI 在编译前会按下载到的 ramdisk 真实大小用 sed 覆盖下面
+	 * 的 end 值（见 workflow 第 7 步），这里写的只是原厂 ramdisk 的参考值。
 	 * 注意 Android 的 boot.img ramdisk 是 gzip 压缩的 cpio（initramfs），
 	 * 内核会把它解到 rootfs 并直接跑 /init，不会再去找块设备根。
 	 */
 	linux,initrd-start = <0x84000000>;
-	linux,initrd-end = <0x84100000>;
+	linux,initrd-end = <0x840CD9F8>;
 
 	/*
 	 * DT 的 stdout-path 留着做双保险，但同样不能带 ":921600n8" ——
