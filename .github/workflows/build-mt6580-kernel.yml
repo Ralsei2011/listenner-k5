@@ -192,7 +192,8 @@ jobs:
               -e BLK_DEV_INITRD -e BLK_DEV_RAM -e RD_GZIP \
               --set-val BLK_DEV_RAM_COUNT 16 --set-val BLK_DEV_RAM_SIZE 16384 \
               -e DEVTMPFS -e DEVTMPFS_MOUNT \
-              -e VT -e VT_CONSOLE -e DUMMY_CONSOLE -d FRAMEBUFFER_CONSOLE
+              -e VT -e VT_CONSOLE -e DUMMY_CONSOLE -d FRAMEBUFFER_CONSOLE \
+              -d DEBUG_RODATA -d STRICT_KERNEL_RWX
           fi
           # K5 分区表里没有 dtbo 分区，overlay 模式生成的 dtb 无法被加载，
           # 且 DTBO_FEATURE=y 会让 k5_bsp.dts 走 /plugin/ 分支（只编出 overlay
@@ -258,6 +259,14 @@ jobs:
               exit 1
             fi
           done
+          # DEBUG_RODATA 必须关：它把 fix_kernmem_perms()/mark_rodata_ro() 变成
+          # stop_machine() 调用，而这段在 K5 上会永久挂住（实测标记停在
+          # "K5DBG2: fix_kernmem_perms" 之后，随后就是看门狗复位）。
+          # 代价只是内核 text 段不再是只读，bring-up 阶段完全可以接受。
+          if grep -q '^CONFIG_DEBUG_RODATA=y' out/.config; then
+            echo "::error::CONFIG_DEBUG_RODATA 还开着，free_initmem 里的 stop_machine 会挂死"
+            exit 1
+          fi
           grep -E '^CONFIG_BLK_DEV_RAM_SIZE|^CONFIG_BLK_DEV_RAM_COUNT' out/.config || true
           echo "[ci] 配置校验通过：DTBO=off, LCM 480x640, 面板=st7701s_wvga_boeips24, 串口=ttyS0/921600"
 
