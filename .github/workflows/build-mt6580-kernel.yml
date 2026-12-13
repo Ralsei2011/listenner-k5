@@ -203,6 +203,14 @@ jobs:
             echo "[ci] 已强制关闭 CONFIG_MTK_DTBO_FEATURE"
           fi
           make O=out olddefconfig
+          # olddefconfig 会按 Kconfig 默认值把 DEBUG_RODATA 又打开（arch/arm
+          # 里它就是 default y），所以必须在 olddefconfig **之后**再关一次，
+          # 否则 free_initmem 里的 stop_machine 又会挂死。
+          if [ -x scripts/config ]; then
+            scripts/config --file out/.config -d DEBUG_RODATA -d STRICT_KERNEL_RWX
+            echo "[ci] olddefconfig 之后再次关闭 DEBUG_RODATA / STRICT_KERNEL_RWX"
+            grep -E 'DEBUG_RODATA|STRICT_KERNEL_RWX' out/.config || true
+          fi
           # 配置写进 build.log 一起回传，否则 node 上只能看到 make 的输出
           {
             echo "===== 关键配置 ====="
