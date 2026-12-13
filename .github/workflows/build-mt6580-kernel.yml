@@ -124,10 +124,16 @@ jobs:
           #   "rootfs image is not initramfs (junk in compressed archive)"
           # 于是 initramfs 解不开、落到 /dev/ram 又挂不上，直接 panic。
           # 所以这里按真实 ramdisk 大小算出 end 再写进 dts。
+          # ramdisk 用哪个由仓库里的 kernel/ramdisk_url.txt 决定：
+          #   原厂 5.1 → .../k5-assets/k5_ramdisk.img
+          #   A10 GSI → .../k5-assets/a10_ramdisk.img
+          # 这样切 ramdisk 只改一行文本，不用动 workflow，也不会漏改第 10 步。
           RAMDISK_URL="${{ inputs.ramdisk_url }}"
           if [ -z "$RAMDISK_URL" ]; then
-            RAMDISK_URL="https://github.com/Ralsei2011/listenner-k5/releases/download/k5-assets/k5_ramdisk.img"
+            RAMDISK_URL=$(tr -d '\r\n' < kernel/ramdisk_url.txt)
           fi
+          [ -n "$RAMDISK_URL" ] || { echo "::error::kernel/ramdisk_url.txt 是空的"; exit 1; }
+          echo "[ci] ramdisk 来源: $RAMDISK_URL"
           wget -q -O "$WORK/ramdisk.img" "$RAMDISK_URL" \
             || { echo "ramdisk 下载失败: $RAMDISK_URL"; exit 1; }
           RS=$(stat -c%s "$WORK/ramdisk.img")
@@ -404,9 +410,9 @@ jobs:
           cd "$WORK/kernel"
           RAMDISK_URL="${{ inputs.ramdisk_url }}"
           if [ -z "$RAMDISK_URL" ]; then
-            RAMDISK_URL="https://github.com/Ralsei2011/listenner-k5/releases/download/k5-assets/k5_ramdisk.img"
-            echo "未指定 ramdisk_url，使用仓库备份的原厂 ramdisk（Android 5.1）"
+            RAMDISK_URL=$(tr -d '\r\n' < ramdisk_url.txt)
           fi
+          echo "[ci] 打包用 ramdisk: $RAMDISK_URL"
           wget -q -O ramdisk.img "$RAMDISK_URL" || { echo "ramdisk 下载失败: $RAMDISK_URL"; exit 1; }
           RSIZE=$(stat -c%s ramdisk.img)
           echo "ramdisk: $RSIZE bytes, magic=$(head -c2 ramdisk.img | xxd -p)"
