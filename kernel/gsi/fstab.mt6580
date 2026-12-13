@@ -1,0 +1,12 @@
+# Android 10 fstab —— Listenner K5 (MT6580)
+# 分区号来自设备实测：adb shell ls /dev/block/platform/mtk-msdc.0/by-name/
+#   p13 nvdata  p14 metadata  p18 system  p19 cache  p20 userdata
+#
+# 注意：/system 由我们自己的 first-stage init 挂（它要赶在 exec init 之前完成），
+# 所以这里不写 system 的 first_stage_mount，避免 init 再挂一次时打架。
+#
+# <src>                  <mnt_point>  <type>  <mnt_flags>                       <fs_mgr_flags>
+/dev/block/mmcblk0p20    /data        ext4    nosuid,nodev,noatime,barrier=1   wait,check,formattable
+/dev/block/mmcblk0p19    /cache       ext4    nosuid,nodev,noatime,barrier=1   wait,check
+/dev/block/mmcblk0p14    /metadata    ext4    noatime,nosuid,nodev,barrier=1   wait,check,formattable
+/dev/block/mmcblk0p13    /nvdata     ext4    noatime,nosuid,nodev,barrier=1   wait,check

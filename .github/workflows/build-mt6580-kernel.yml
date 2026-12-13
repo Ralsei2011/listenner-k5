@@ -109,6 +109,32 @@ jobs:
             "${{ inputs.kernel_repo || 'https://github.com/mrsnailo/android_kernel_mediatek_k80' }}" kernel
           du -sh kernel
 
+      - name: 6.5 编译 GSI first-stage init（静态，不链接 libc）
+        run: |
+          # Android 10 的 first-stage init 必须在 /system 挂之前跑起来，而 GSI
+          # 里的 init 是动态链接（PT_INTERP=/system/bin/bootstrap/linker，还
+          # NEEDED 了 23 个 /system/lib 下的库），只能当第二阶段用。
+          # 所以用内核同一套交叉工具链编一个静态的裸系统调用版本。
+          mkdir -p "$WORK"
+          # 直接 gcc -c + ld 两段：Android 的 gcc 4.9 默认出 PIE，
+          # PIE 可执行体带 PT_INTERP 隐患、且源码里没有任何库可链，
+          # 所以干脆绕过 driver 自带的链接参数，用 ld 出一个干净的 ET_EXEC。
+          ${CROSS}gcc -c -std=gnu99 -O2 -march=armv7-a -marm \
+            -ffreestanding -fno-pic -fno-builtin \
+            -fno-unwind-tables -fno-asynchronous-unwind-tables \
+            -o "$WORK/first_stage.o" kernel/gsi/first_stage.c \
+            || { echo "::error::first_stage.c 编译失败"; exit 1; }
+          ${CROSS}ld -static -e _start -Ttext=0x00008000 --build-id=none \
+            -o "$WORK/first_stage_init" "$WORK/first_stage.o" \
+            || { echo "::error::first_stage 链接失败"; exit 1; }
+          file "$WORK/first_stage_init" || true
+          # 必须是静态：不能有 INTERP 段
+          if ${CROSS}readelf -l "$WORK/first_stage_init" | grep -q INTERP; then
+            echo "::error::first_stage_init 依赖动态链接器，在 /system 挂载前必然 exec 失败"
+            exit 1
+          fi
+          echo "[ci] first-stage init: $(stat -c%s "$WORK/first_stage_init") 字节"
+
       - name: 7. 挂入 K5 面板驱动 / 设备树，并按真实 ramdisk 大小写 initrd 区间
         run: |
           python3 scripts/apply_overlay.py "$WORK/kernel" \
@@ -134,8 +160,20 @@ jobs:
           fi
           [ -n "$RAMDISK_URL" ] || { echo "::error::kernel/ramdisk_url.txt 是空的"; exit 1; }
           echo "[ci] ramdisk 来源: $RAMDISK_URL"
-          wget -q -O "$WORK/ramdisk.img" "$RAMDISK_URL" \
-            || { echo "ramdisk 下载失败: $RAMDISK_URL"; exit 1; }
+          case "$RAMDISK_URL" in
+            build:gsi)
+              # 本地生成 A10 ramdisk：静态 first_stage + fstab
+              python3 scripts/make_a10_ramdisk.py \
+                --first-stage "$WORK/first_stage_init" \
+                --fstab kernel/gsi/fstab.mt6580 \
+                --out "$WORK/ramdisk.img" || {
+                  echo "::error::ramdisk 生成失败"; exit 1; }
+              ;;
+            *)
+              wget -q -O "$WORK/ramdisk.img" "$RAMDISK_URL" \
+                || { echo "ramdisk 下载失败: $RAMDISK_URL"; exit 1; }
+              ;;
+          esac
           RS=$(stat -c%s "$WORK/ramdisk.img")
           END=$(printf '0x%X' $((0x84000000 + RS)))
           DTS="$WORK/kernel/arch/arm/boot/dts/k5_bsp.dts"
@@ -414,7 +452,18 @@ jobs:
             RAMDISK_URL=$(tr -d '\r\n' < "$GITHUB_WORKSPACE/kernel/ramdisk_url.txt")
           fi
           echo "[ci] 打包用 ramdisk: $RAMDISK_URL"
-          wget -q -O ramdisk.img "$RAMDISK_URL" || { echo "ramdisk 下载失败: $RAMDISK_URL"; exit 1; }
+          if [ -f "$WORK/ramdisk.img" ]; then
+            cp "$WORK/ramdisk.img" ramdisk.img
+            echo "[ci] 复用第 7 步生成/下载的 ramdisk"
+          else
+            case "$RAMDISK_URL" in
+              build:gsi)
+                echo "::error::第 7 步没有产出 ramdisk.img（build:gsi 模式）"; exit 1 ;;
+              *)
+                wget -q -O ramdisk.img "$RAMDISK_URL" \
+                  || { echo "ramdisk 下载失败: $RAMDISK_URL"; exit 1; } ;;
+            esac
+          fi
           RSIZE=$(stat -c%s ramdisk.img)
           echo "ramdisk: $RSIZE bytes, magic=$(head -c2 ramdisk.img | xxd -p)"
           # 设备树里的 initrd 区间在第 7 步按同一个 ramdisk 大小算好了，

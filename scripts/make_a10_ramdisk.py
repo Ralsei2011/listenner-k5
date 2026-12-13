@@ -2,19 +2,20 @@
 # -*- coding: utf-8 -*-
 """生成 Android 10 GSI 用的 first-stage ramdisk（纯 Python，不依赖 Linux 工具）。
 
-背景：
-    K5 原厂 ramdisk 是 Android 5.1 的，里面的 init 只会去挂 3.10 那一套
-    `/dev/block/platform/mtk-msdc.0/by-name/*`，在 4.9 内核上根本挂不上，
-    更不可能去启动 Android 10 的系统。
+为什么需要它：
+    K5 原厂 ramdisk 是 Android 5.1 的，里面的 init 只认 3.10 那套
+    /dev/block/platform/mtk-msdc.0/by-name/*，在 4.9 内核上挂不上 /system。
+    而 GSI 里的 /system/bin/init 是动态链接的（PT_INTERP 指向
+    /system/bin/bootstrap/linker，还 NEEDED 了 23 个在 /system/lib 下的库），
+    只能当第二阶段用 —— 真正的 first-stage init 必须由设备的 ramdisk 提供。
 
-    Android 10 的 first-stage init 是静态二进制，行为完全由 ramdisk 里的
-    fstab 决定：它会按 fstab 挂 /system，然后 exec /system/bin/init 进第二阶段。
-    所以只要 ramdisk 里放两样东西就够：
-        /init           ← 从 A10 GSI 里抠出来的 /system/bin/init（静态，ARM 32）
-        /fstab.mt6580   ← 用真实分区号（mmcblk0p18=system 等）写的 fstab
+    所以 /init 用 kernel/gsi/first_stage.c 编出来的静态程序（不依赖 libc），
+    它挂完 /dev /proc /sys /selinuxfs /system 之后 exec /system/bin/init，
+    同时把 fstab 放进 ramdisk，供 init 的 second_stage 挂 /data 等分区。
 
 用法：
-    python3 scripts/make_a10_ramdisk.py --init init.bin --out a10_ramdisk.img
+    python3 scripts/make_a10_ramdisk.py --first-stage first_stage_init \\
+        --fstab kernel/gsi/fstab.mt6580 --out ramdisk.img
 """
 
 import argparse
@@ -23,20 +24,6 @@ import io
 import sys
 from pathlib import Path
 
-# K5 实测分区表（adb 读 /dev/block/platform/mtk-msdc.0/by-name/ 得到）
-#   p7 boot   p8 recovery  p13 nvdata  p14 metadata  p18 system
-#   p19 cache p20 userdata p21 flashinfo
-FSTAB = """\
-# Android 10 first-stage fstab — Listenner K5 (MT6580)
-# 分区号来自设备实测：adb ls /dev/block/platform/mtk-msdc.0/by-name/
-# <src>                     <mnt_point>  <type>  <mnt_flags>                       <fs_mgr_flags>
-/dev/block/mmcblk0p18       /system      ext4    ro,barrier=1                     wait,first_stage_mount
-/dev/block/mmcblk0p19       /cache       ext4    nosuid,nodev,noatime,barrier=1   wait,check
-/dev/block/mmcblk0p20       /data        ext4    nosuid,nodev,noatime,barrier=1   wait,check,formattable
-/dev/block/mmcblk0p14       /metadata    ext4    noatime,nosuid,nodev,barrier=1   wait,check,formattable
-/dev/block/mmcblk0p13       /nvdata      ext4    noatime,nosuid,nodev,barrier=1   wait,check
-"""
-
 
 def cpio_newc(entries) -> bytes:
     """entries: [(name, mode, data_bytes), ...] → newc cpio 归档"""
@@ -44,18 +31,13 @@ def cpio_newc(entries) -> bytes:
     ino = 1
     for name, mode, data in entries:
         namebytes = name.encode() + b"\x00"
-        fields = [
-            ino, mode, 0, 0, 1, 0, len(data), 0, 0, 0, 0, len(namebytes), 0
-        ]
-        hdr = b"070701" + b"".join(b"%08X" % f for f in fields)
-        out.write(hdr)
+        fields = [ino, mode, 0, 0, 1, 0, len(data), 0, 0, 0, 0, len(namebytes), 0]
+        out.write(b"070701" + b"".join(b"%08X" % f for f in fields))
         out.write(namebytes)
-        pad = (-(110 + len(namebytes))) % 4
-        out.write(b"\x00" * pad)
+        out.write(b"\x00" * ((-(110 + len(namebytes))) % 4))
         out.write(data)
         out.write(b"\x00" * ((-len(data)) % 4))
         ino += 1
-    # 结尾：一个名为 TRAILER!!! 的空条目，Linux 靠它判断结束
     tradename = b"TRAILER!!!\x00"
     fields = [0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, len(tradename), 0]
     out.write(b"070701" + b"".join(b"%08X" % f for f in fields))
@@ -66,43 +48,49 @@ def cpio_newc(entries) -> bytes:
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--init", required=True, help="A10 GSI 里抠出来的 /system/bin/init")
+    ap.add_argument("--first-stage", required=True, help="静态 first-stage init 可执行文件")
+    ap.add_argument("--fstab", required=True, help="fstab.<hardware> 源文件")
+    ap.add_argument("--hardware", default="mt6580", help="ro.hardware，决定 fstab 文件名")
     ap.add_argument("--out", required=True)
-    ap.add_argument("--fstab", default="", help="自定义 fstab 文件（默认用内置的 K5 分区表）")
     args = ap.parse_args()
 
-    init_data = Path(args.init).read_bytes()
-    if init_data[:4] != b"\x7fELF":
-        print("!! --init 不是 ELF 文件")
+    fs = Path(args.first_stage).read_bytes()
+    if fs[:4] != b"\x7fELF":
+        print("!! first-stage 不是 ELF")
         return 1
-    if init_data[4] != 1 or int.from_bytes(init_data[18:20], "little") != 0x28:
-        print("!! init 不是 ARM 32 位 ELF（class=%d machine=%#x）"
-              % (init_data[4], int.from_bytes(init_data[18:20], "little")))
+    if fs[4] != 1 or int.from_bytes(fs[18:20], "little") != 0x28:
+        print("!! first-stage 不是 ARM 32 位 ELF")
         return 1
-    if b"/system/bin/init" not in init_data:
-        print("!! init 里找不到 /system/bin/init 字符串，可能不是 first-stage init")
+    # 必须是静态的：PT_INTERP(3) 存在就说明还在依赖动态链接器
+    e_phoff = int.from_bytes(fs[28:32], "little")
+    e_phentsize = int.from_bytes(fs[42:44], "little")
+    e_phnum = int.from_bytes(fs[44:46], "little")
+    for i in range(e_phnum):
+        o = e_phoff + i * e_phentsize
+        if int.from_bytes(fs[o:o + 4], "little") == 3:
+            print("!! first-stage 带 PT_INTERP，不是静态链接 —— 在 /system 挂载前跑不起来")
+            return 1
 
-    fstab = Path(args.fstab).read_bytes() if args.fstab else FSTAB.encode()
+    fstab = Path(args.fstab).read_bytes()
+    fname = "fstab." + args.hardware
 
     entries = [
-        ("init", 0o100755, init_data),
-        ("fstab.mt6580", 0o100644, fstab),
+        ("init", 0o100755, fs),
+        (fname, 0o100644, fstab),
+        # A10 的 init 在 first-stage 视图下会先找 /first_stage_ramdisk/fstab.*
+        ("first_stage_ramdisk/" + fname, 0o100644, fstab),
     ]
     cpio = cpio_newc(entries)
-    # mtime=0 让产物可复现
     buf = io.BytesIO()
     with gzip.GzipFile(fileobj=buf, mode="wb", compresslevel=9, mtime=0) as gz:
         gz.write(cpio)
     blob = buf.getvalue()
 
     Path(args.out).write_bytes(blob)
-    print(f"init      : {len(init_data)} 字节")
-    print(f"fstab     : {len(fstab)} 字节")
-    print(f"cpio      : {len(cpio)} 字节")
-    print(f"gzip 后   : {len(blob)} 字节  (initrd 上限 1MiB = {1048576})")
-    if len(blob) > 1048576:
-        print("!! 超过 1MiB，设备树里的 initrd 区间上限会被 CI 拦住")
-        return 1
+    print(f"first-stage: {len(fs)} 字节（静态）")
+    print(f"{fname}: {len(fstab)} 字节")
+    print(f"cpio       : {len(cpio)} 字节")
+    print(f"gzip 后    : {len(blob)} 字节")
     return 0
 
 

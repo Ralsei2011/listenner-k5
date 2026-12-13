@@ -1,1 +1,1 @@
-https://github.com/Ralsei2011/listenner-k5/releases/download/k5-assets/a10_ramdisk.img
+build:gsi
