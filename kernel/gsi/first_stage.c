@@ -43,12 +43,14 @@ typedef unsigned int u32;
 #define SYS_reboot     88
 
 #define MS_RDONLY       1
+#define MS_REMOUNT     32
 #define S_IFCHR     0020000
 #define S_IFBLK     0060000
 
 /* 老式 dev_t 编码：major<<8 | minor */
 #define DEV_MMCBLK0         ((179u << 8) | 0u)
-#define DEV_SYSTEM_P18      ((179u << 8) | 18u)   /* system 分区 */
+#define DEV_SYSTEM_P18      ((179u << 8) | 18u)   /* system 分区（LK [17]） */
+#define DEV_VENDOR_P19      ((179u << 8) | 19u)   /* vendor 分区（LK [18]，新增） */
 #define DEV_CONSOLE         ((5u << 8) | 1u)
 #define DEV_NULL            ((1u << 8) | 3u)
 
@@ -182,6 +184,7 @@ void _start(void)
 	mkdir_("/dev/block");
 	mknod_("/dev/block/mmcblk0", S_IFBLK | 0600, DEV_MMCBLK0);
 	mknod_("/dev/block/mmcblk0p18", S_IFBLK | 0600, DEV_SYSTEM_P18);
+	mknod_("/dev/block/mmcblk0p19", S_IFBLK | 0600, DEV_VENDOR_P19);
 	mkdir_("/dev/pts");
 	do_mount("devpts", "/dev/pts", "devpts", 0);
 	mkdir_("/proc");
@@ -209,29 +212,48 @@ void _start(void)
 	else
 		say("[k5fs] /system/bin/init NOT found\n");
 
-	/* ---- 2.5 假的 /vendor ----
-	 * 这台机器没有 vendor 分区，而 GSI 的 SELinux 策略是源码形式
-	 * （/system/etc/selinux/plat_sepolicy.cil + mapping/29.0.cil），
-	 * init 走编译路线前必须先读到 /vendor/etc/selinux/plat_sepolicy_vers.txt
-	 * 才知道按哪个版本编译。实测缺这个文件就直接
-	 *   init: Unable to load SELinux policy → InitFatalReboot
-	 * 所以这里用 tmpfs 造一个最小 /vendor，只放这一个文件。 */
+	/* ---- 2.5 /vendor：真分区优先，tmpfs 兜底 ----
+	 * 分区表已经加上 vendor（LK [18] = Linux p19，512M），所以这里先挂真分区。
+	 * 挂不上（vendor 镜像还没刷 / 文件系统坏了）才退回 tmpfs 假 vendor ——
+	 * 保证 SELinux 那一步无论如何都能过。
+	 *
+	 * GSI 的 SELinux 策略是源码形式（/system/etc/selinux/plat_sepolicy.cil
+	 * + mapping/29.0.cil），init 编译前必须读到
+	 * /vendor/etc/selinux/plat_sepolicy_vers.txt，缺了就
+	 *   init: Unable to load SELinux policy → InitFatalReboot。
+	 * secilc 命令行还要 nonplat_sepolicy.cil，且**不能是 0 字节**
+	 * （实测空文件报 Failure reading file），放一行注释即可。 */
 	mkdir_("/vendor");
-	r = do_mount("tmpfs", "/vendor", "tmpfs", 0);
-	hexline("[k5fs] /vendor tmpfs result=", (u32)(r < 0 ? -r : 0));
+	r = do_mount("/dev/block/mmcblk0p19", "/vendor", "ext4", 0);
+	if (r < 0)
+		r = do_mount("/dev/block/mmcblk0p19", "/vendor", "", 0);
+	if (r < 0) {
+		hexline("[k5fs] vendor p19 mount failed err=", (u32)(-r));
+		r = do_mount("tmpfs", "/vendor", "tmpfs", 0);
+		hexline("[k5fs] /vendor tmpfs fallback=", (u32)(r < 0 ? -r : 0));
+	} else {
+		say("[k5fs] /vendor mounted from mmcblk0p19\n");
+	}
+
+	/* 真分区是 rw 挂的（上面 flags=0），缺文件就补上；
+	 * tmpfs 上当然每次都要写。mknod/mkdir 已存在时返回 EEXIST，无害。 */
 	mkdir_("/vendor/etc");
 	mkdir_("/vendor/etc/selinux");
-	r = write_file("/vendor/etc/selinux/plat_sepolicy_vers.txt", "29.0\n", 0644);
-	hexline("[k5fs] plat_sepolicy_vers.txt write=", (u32)(r < 0 ? -r : 0));
+	if (sys5(SYS_open, (long)"/vendor/etc/selinux/plat_sepolicy_vers.txt", 0, 0, 0, 0) < 0) {
+		r = write_file("/vendor/etc/selinux/plat_sepolicy_vers.txt", "29.0\n", 0644);
+		hexline("[k5fs] plat_sepolicy_vers.txt write=", (u32)(r < 0 ? -r : 0));
+	}
+	if (sys5(SYS_open, (long)"/vendor/etc/selinux/nonplat_sepolicy.cil", 0, 0, 0, 0) < 0) {
+		r = write_file("/vendor/etc/selinux/nonplat_sepolicy.cil",
+			       "; k5: no vendor policy on this device\n", 0644);
+		hexline("[k5fs] nonplat_sepolicy.cil write=", (u32)(r < 0 ? -r : 0));
+	}
 
-	/* init 编译策略时会把 /system/bin/secilc 跑起来，命令行里带
-	 *   /vendor/etc/selinux/nonplat_sepolicy.cil
-	 * 本机没有 vendor 分区，也就没有这份"非平台策略"。
-	 * 实测空文件不行：secilc 报 Failure reading file（0 字节读不了），
-	 * 所以放一行注释 —— 非空、且不定义任何规则，等于"vendor 侧没有策略"。 */
-	r = write_file("/vendor/etc/selinux/nonplat_sepolicy.cil",
-		       "; k5: no vendor policy on this device\n", 0644);
-	hexline("[k5fs] nonplat_sepolicy.cil write=", (u32)(r < 0 ? -r : 0));
+	/* 补完文件再转只读，避免 A10 把 vendor 当可写分区反复折腾 eMMC。
+	 * MS_REMOUNT|MS_RDONLY；失败也不致命（fstab 里 vendor 不参与 mount_all）。 */
+	r = sys5(SYS_mount, (long)"/dev/block/mmcblk0p19", (long)"/vendor", (long)"ext4",
+		 (long)(MS_REMOUNT | MS_RDONLY), (long)"");
+	hexline("[k5fs] /vendor remount ro err=", (u32)(r < 0 ? -r : 0));
 
 	/* ---- 3. 交给 A10 的 init ---- */
 	say("[k5fs] exec /system/bin/init selinux_setup\n");
@@ -241,8 +263,20 @@ void _start(void)
 	static char e0[] = "PATH=/sbin:/system/sbin:/system/bin:/system/xbin";
 	static char e1[] = "ANDROID_ROOT=/system";
 	static char e2[] = "ANDROID_DATA=/data";
+	/* 2026-12-13 实测：A10 init 进 SecondStageMain 后第一件事之一就是
+	 *   property_set("ro.boottime.init", getenv("INIT_STARTED_AT"));
+	 *   property_set("ro.boottime.init.selinux", getenv("INIT_SELINUX_TOOK"));
+	 * （init.cpp:655/656）。bionic 的 property_set 内部会对 value 做 strlen，
+	 * 传 NULL 就是 NULL 解引用 —— 现场栈：
+	 *   #04 libc.so strlen_a15+68
+	 *   #05 init SecondStageMain+1688
+	 * 然后 InstallRebootSignalHandlers 抓到 SIGSEGV → InitFatalReboot。
+	 * 这两个变量本该由**设备自己的** first-stage init 设好，GSI 里没有，
+	 * 只能在这里补。值给 0 即可（只是 boottime 属性，不参与逻辑）。 */
+	static char e3[] = "INIT_STARTED_AT=0";
+	static char e4[] = "INIT_SELINUX_TOOK=0";
 	static char *argv[] = { a0, a1, 0 };
-	static char *envp[] = { e0, e1, e2, 0 };
+	static char *envp[] = { e0, e1, e2, e3, e4, 0 };
 
 	r = sys5(SYS_execve, (long)a0, (long)argv, (long)envp, 0, 0);
 	hexline("[k5fs] EXEC FAILED err=", (u32)(-r));

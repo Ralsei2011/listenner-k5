@@ -1,12 +1,19 @@
 # Android 10 fstab —— Listenner K5 (MT6580)
-# 分区号来自设备实测：adb shell ls /dev/block/platform/mtk-msdc.0/by-name/
-#   p13 nvdata  p14 metadata  p18 system  p19 cache  p20 userdata
+# 2026-12-13 分区表改动后的**新**编号（LK 打印的 [N] 是 0-based，Linux 分区号 = N+1）：
+#   [17] system → p18   [18] vendor → p19（新增）  [19] cache → p20
+#   [20] userdata → p21  [21] flashinfo → p22
+#   nvdata(p13)/metadata(p14) 在 system 之前，前 17 项一个字节没动，编号不变。
+#
+# 关键：旧表里 p18=system/p19=cache/p20=userdata；新增 vendor 插在 system 之后，
+# 于是 cache 和 userdata 各后移一位。若继续用旧编号，/data 会挂到 cache 分区
+# （只有 256M），/cache 会挂到刚刷进去的 vendor 上并被 formattable 清掉。
 #
 # 注意：/system 由我们自己的 first-stage init 挂（它要赶在 exec init 之前完成），
 # 所以这里不写 system 的 first_stage_mount，避免 init 再挂一次时打架。
+# /vendor 同样由 first-stage 挂（真分区优先，失败退回 tmpfs 假 vendor）。
 #
 # <src>                  <mnt_point>  <type>  <mnt_flags>                       <fs_mgr_flags>
-/dev/block/mmcblk0p20    /data        ext4    nosuid,nodev,noatime,barrier=1   wait,check,formattable
-/dev/block/mmcblk0p19    /cache       ext4    nosuid,nodev,noatime,barrier=1   wait,check
+/dev/block/mmcblk0p21    /data        ext4    nosuid,nodev,noatime,barrier=1   wait,check,formattable
+/dev/block/mmcblk0p20    /cache       ext4    nosuid,nodev,noatime,barrier=1   wait,check
 /dev/block/mmcblk0p14    /metadata    ext4    noatime,nosuid,nodev,barrier=1   wait,check,formattable
-/dev/block/mmcblk0p13    /nvdata     ext4    noatime,nosuid,nodev,barrier=1   wait,check
+/dev/block/mmcblk0p13    /nvdata      ext4    noatime,nosuid,nodev,barrier=1   wait,check
