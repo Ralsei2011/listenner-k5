@@ -183,6 +183,29 @@ def main():
             "arm/mm/init.c 跳过 fix_kernmem_perms",
             applied2,
         )
+        # v13 实测：fix_kernmem_perms / free_tcmmem / poison_init_mem%lx..
+        # 三行都打出来了，然后又是彻底静默。poison 本身只是把 init 段写成
+        # 0xe7fddef0（1MB，循环 26 万次，微秒级），不可能是它自己卡住；
+        # 但它后面那句 free_initmem_default(-1) 会经 free_reserved_area 把
+        # 这一大段还给伙伴系统 —— 在 K5 这套内存布局上非常可能出问题。
+        #
+        # bring-up 阶段不回收这 1MB 完全可以接受（真正要的是把 /init 放出来），
+        # 所以这两步一起跳过，只留标记，进度优先。
+        s2 = rep(
+            s2,
+            "\tpoison_init_mem(__init_begin, __init_end - __init_begin);\n",
+            "\t/* K5: 跳过 poison_init_mem，1MB init 段不写 0xe7fddef0 */\n",
+            "arm/mm/init.c 跳过 poison_init_mem",
+            applied2,
+        )
+        s2 = rep(
+            s2,
+            "\tif (!machine_is_integrator() && !machine_is_cintegrator())\n"
+            "\t\tfree_initmem_default(-1);\n",
+            "\t/* K5: 跳过 free_initmem_default，1MB 不还给伙伴系统 */\n",
+            "arm/mm/init.c 跳过 free_initmem_default",
+            applied2,
+        )
         # mark_rodata_ro 同样只保留函数、不做事（调用点不动，避免 unused 告警）
         s2 = rep(
             s2,
