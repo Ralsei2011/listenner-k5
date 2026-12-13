@@ -1,0 +1,48 @@
+# 最小主 init.rc —— Listenner K5 / Android 10 GSI (phh)
+#
+# 为什么需要：phh 系 GSI **不带主 /init.rc**，它假设设备 vendor 分区提供
+# /vendor/etc/init/hw/init.rc，并通过 ro.boot.init_rc 指过去。K5 的 vendor
+# 是我们用 tmpfs 现造的，没有这个文件；AOSP init 的 LoadBootScripts 默认
+# 读 /init.rc —— 两边都没有，于是 init 在 property 阶段后就静默 reboot。
+#
+# 这里给一个能跑通主线的最小版本：只做 trigger 链 + mount_all + class_start。
+# 其它 rc（zygote/adbd/vndk/phh 等）由 init 自动从 /system/etc/init 扫描导入，
+# service 定义在那里，这里只负责触发 class_start。
+# 去掉所有写 sysfs / 硬件相关的语句——K5 没那些节点，写了只会报错。
+
+on early-init
+    mkdir /dev/socket 0755 root root
+    start ueventd
+
+on init
+    sysclktz 0
+    mkdir /mnt 0771 root root
+    mkdir /mnt/vendor 0700 root root
+    mkdir /data 0771 root root
+    mkdir /cache 0771 root root
+
+# 主线 trigger 链（AOSP 10 标准顺序）
+on early-fs
+on fs
+on post-fs
+on late-fs
+on post-fs-data
+    mkdir /data/misc 01771 system misc
+    mkdir /data/property 0700 root root
+on early-boot
+on boot
+    class_start core
+    class_start main
+    class_start late_start
+
+on zygote-start
+    class_start main
+
+on property:sys.powerctl=*
+    powerctl ${sys.powerctl}
+
+service ueventd /system/bin/ueventd
+    class core
+    critical
+    seclabel u:r:ueventd:s0
+    shutdown critical

@@ -175,10 +175,15 @@ jobs:
           ASSETS="https://github.com/Ralsei2011/listenner-k5/releases/download/k5-assets"
           case "$RAMDISK_URL" in
             build:gsi)
-              # A10 启动：静态 first_stage + fstab
+              # A10 启动：静态 first_stage + fstab + 最小主 init.rc。
+              # phh GSI 不带 /init.rc（它靠 vendor 提供，并用 ro.boot.init_rc
+              # 指过去），K5 的 vendor 是 tmpfs 现造的没有这个文件，
+              # AOSP init 默认读 /init.rc → 两边都缺 → property 后静默 reboot。
+              # 塞一个最小主线 init.rc 让 LoadBootScripts 能解析。
               python3 scripts/make_ramdisk.py \
                 --init "$WORK/first_stage_init" \
                 --fstab kernel/gsi/fstab.mt6580 \
+                --extra "init.rc=kernel/gsi/init.k5.rc" \
                 --out "$WORK/ramdisk.img" || {
                   echo "::error::ramdisk 生成失败"; exit 1; }
               ;;
