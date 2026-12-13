@@ -187,6 +187,20 @@ void _start(void)
 	mknod_("/dev/block/mmcblk0p19", S_IFBLK | 0600, DEV_VENDOR_P19);
 	mkdir_("/dev/pts");
 	do_mount("devpts", "/dev/pts", "devpts", 0);
+	/* 2026-12-13：init 的 StartPropertyService() 要在 /dev/socket 下建
+	 * property_service socket。真机的 first-stage init 会建这个目录，
+	 * 我们漏了 → create_socket 失败 → PLOG(FATAL) → InitFatalReboot，
+	 * 现象就是 property 加载完后静默重启（无 backtrace）。 */
+	mkdir_("/dev/socket");
+	mkdir_("/dev/shm");
+	/* A10 init 后续 mount_all / init.rc 会用到这些挂载点，先建好。
+	 * mkdir 已存在返回 EEXIST，无害。 */
+	mkdir_("/data");
+	mkdir_("/cache");
+	mkdir_("/mnt");
+	mkdir_("/mnt/vendor");
+	mkdir_("/odm");
+	mkdir_("/product");
 	mkdir_("/proc");
 	do_mount("proc", "/proc", "proc", 0);
 	mkdir_("/sys");
