@@ -12,9 +12,11 @@
 >   （18598 规则 / 1274 类型）、`init second stage started!` 正常。
 > - SIGSEGV ✅ 根因找到并修复（缺 `INIT_STARTED_AT`/`INIT_SELINUX_TOOK`
 >   两个环境变量，导致 `property_set(getenv(...))` 对 NULL 做 strlen）。
-> - **当前卡点 ❌：init 走完 `restorecon` + property 加载后静默 `reboot()`，**
->   **没有 backtrace、没有 fatal 日志。换 GSI、补 `/dev/socket`、塞 `/init.rc`**
->   **都无效，根因未定 —— 下周继续（见 3.8）。**
+> - **当前卡点 ❌：init 走完 `restorecon` + property 加载后 43ms 内主动 `reboot(2)`。**
+>   2026-12-13 晚已定位调用路径（不再是"无头绪静默重启"）：PID1 的 `SyS_reboot`
+>   栈抓到、魔数 `fee1dead`；`lm3642_init` Oops 是 shutdown 后果不是原因。
+>   疑似触发源：空 vendor tmpfs 缺 prop 文件 → GSI 的 gsid 设 `sys.powerctl`。
+>   已补 vendor 内容（只改代码未编译），下周编译验证 + 抓 `sys.powerctl` 具体值（见 3.8）。
 
 ---
 
@@ -111,7 +113,8 @@ CI 第 6.5 步用 `gcc -c` + `ld` 两段编译（Android gcc 4.9 默认出 PIE�
 3. `mknod /dev/block/mmcblk0p18`（179:18）——没有 devtmpfs 时这块必须自己做
 4. 挂 proc / sysfs / selinuxfs
 5. 挂 `/system`（只读 ext4）
-6. 造最小 `/vendor`（tmpfs）并写 `plat_sepolicy_vers.txt` + `nonplat_sepolicy.cil`
+6. 造最小 `/vendor`（tmpfs）并写 `plat_sepolicy_vers.txt` + `nonplat_sepolicy.cil`；
+   2026-12-13 晚补 `default.prop`/`build.prop`/两个 `*_property_contexts`（见 3.8）
 7. `execve("/system/bin/init", {"init", "selinux_setup"})`
 
 ### 3.3 两个只有实测才知道的坑
@@ -209,41 +212,108 @@ CI 用 `--extra "init.rc=..."` 塞进 ramdisk。
 `/system/etc/init/gsi/init.vndk-27.rc`，device tree 也需要 `firmware/android`
 节点配合，下周从这条线继续查。
 
-### 3.8 当前卡点与下周计划（未完成）
+### 3.8 当前卡点：init 主动 reboot(2)（2026-12-13 晚重大进展）
 
-**现象**：init 每次固定走到这里就静默 `reboot()`：
+**现象**（`_dev/uart_921600_261213_173909.log`，两轮一致）：
 
 ```
-init: init second stage started!
-init: Could not read properties from '/vendor/etc/selinux/vendor_property_contexts'
-init: Using Android DT directory /proc/device-tree/firmware/android/
-init: Running restorecon...
-init: Overriding previous 'ro.' property ...
-init: Couldn't load property file '/vendor/default.prop': No such file or directory
-init: Couldn't load property file '/vendor/build.prop': No such file or directory
-init: Couldn't load property file '/odm/etc/build.prop': No such file or directory
-→ Unable to handle kernel NULL pointer dereference at 00000078
-  （lm3642_init Oops，在 device_shutdown 里，是 reboot 的副作用）
-→ 看门狗复位 → LK 自愈回 FASTBOOT
+6.221  init: init second stage started!
+6.225  init: Could not read properties from '/vendor/etc/selinux/vendor_property_contexts'
+6.227  init: Could not read properties from '/vendor/etc/selinux/nonplat_property_contexts'
+6.278  init: Using Android DT directory /proc/device-tree/firmware/android/
+6.287  init: Running restorecon...
+6.299  init: Couldn't load property file '/vendor/default.prop': No such file
+6.301  init: Couldn't load property file '/vendor/build.prop': No such file
+6.303  init: Couldn't load property file '/odm/etc/build.prop': No such file
+6.346  [msdc]msdc power off          ← 43ms 后直接进入 shutdown
+6.359  [PWM] disp_pwm_set_backlight level=0
+6.361  [PMIC] ******** MT pmic driver shutdown!! ********
+6.367  Unable to handle kernel NULL pointer dereference at 00000078
+       PC: lm3642_init+0x18  LR: lm3642_set_driver+0xdc
+7.531  kernel_restart ← SyS_reboot+0x1c0 ← ret_fast_syscall
+       r8=fee1dead（LINUX_REBOOT_MAGIC1）
+7.540  exception reboot → LK 自愈回 FASTBOOT
 ```
 
-**已排除**：换 GSI（两版都试过）、补 `/dev/socket`、塞 `/init.rc`、补 vendor 分区。
-**没有** backtrace、没有 fatal 日志 —— 不是信号崩溃，是 init 主动 `reboot()`。
+#### 关键结论：不是崩溃，是 init 主动、静默地调了 `reboot(2)`
 
-**下周方向**（按优先级）：
-1. 在内核 `SyS_reboot` 里插 `dump_stack()` + 打印 pid/时间戳，重编内核，
-   精确定位 init 是从哪一行调的 reboot（用户态栈可以用 `dump_stack` 的
-   LR 链或直接 `show_stack` 看）。
-2. 核对设备树 `/proc/device-tree/firmware/android/` 下的 `compatible` /
-   `flashlocked` 等节点 —— init 的 `process_kernel_dt()` 会读它们，
-   A10 的 `IsGsiRunning()` / vbmeta 判断可能因此触发 reboot。
-3. 给 tmpfs vendor 补 `build.prop` / `default.prop` / property_contexts，
-   消除 property 阶段的 "Couldn't load" 后再看是否还重启。
-4. 考虑换 phh 官方配套的 ramdisk 方案，或直接用 phh 的
-   `init.legacy-gsi.rc` 路径（`ro.boot.init_rc` 指向它）。
+之前把它当"无 backtrace 的神秘重启"，其实 backtrace 一直都在——只是它是
+**内核 shutdown 路径的栈**，不是 init 崩溃栈。完整调用链：
+
+```
+ret_fast_syscall → SyS_reboot(MAGIC1=fee1dead) → kernel_restart
+  → device_shutdown → platform_drv_shutdown → flashlight_shutdown
+  → fl_uninit → lm3642_set_driver → lm3642_init → NULL deref
+```
+
+- `lm3642_init` 的 Oops **发生在 reboot 之后**（device_shutdown 里），
+  是"机器本来就在关机"的副作用，**不是根因**。之前判断对了，现在有栈为证。
+- PID=1、Comm=init 发起的系统调用。init 自己决定重启，且**不打 fatal 日志**。
+
+#### 为什么"静默"——AOSP 10 源码对照
+
+`system/core/init/init.cpp`（android-10.0.0_r47）的 `property_changed()`：
+
+```cpp
+if (name == "sys.powerctl") {
+    shutdown_command = value;
+    do_shutdown = true;      // 下一个主循环命令前立即处理，绕过事件队列
+}
+```
+
+主循环检测 `do_shutdown` 后调 `HandlePowerctlMessage` → `RebootSystem()` → `reboot(2)`。
+**这条路径不打任何日志**——与日志现象完全吻合。相比之下 SIGSEGV/fatal 会走
+`InitFatalReboot` 并打印 `Received signal...` / backtrace，本次都没有，因此可以反推：
+**是某个模块 setprop 了 `sys.powerctl`，而不是 init 崩溃。**
+
+#### 触发源推断（待验证）
+
+日志停在 property 加载（恰好此时加载 `/vendor/*.prop` 失败），紧接着就重启。
+GSI 镜像里搜到：
+
+- `sys.powerctl` ↔ `reboot,adb` / `init.svc.gsid` / `Unable to start gsid`
+  在镜像中是相邻的——即 **gsid 服务起不来时会设 sys.powerctl**。
+- 而 gsid 依赖 vendor：我们的 `/vendor` 是 tmpfs 假分区，缺
+  `default.prop`、`build.prop`、`vendor_property_contexts`、`nonplat_property_contexts`。
+- phh GSI 的 `init.legacy-gsi.rc` 只是 `import /system/etc/init/gsi/init.vndk-27.rc`
+  （内容是 `setprop ro.vndk.version 27`），**不含 reboot**，已排除它直接触发。
+
+**因此最可能链路**：空 vendor → gsid（或 vendor-dependent 逻辑）启动失败 →
+`setprop sys.powerctl <值>` → init 静默 reboot。
+
+#### 本次已做的修复（只改代码，未编译）
+
+`kernel/gsi/first_stage.c` 在 tmpfs vendor 里补写：
+
+| 文件 | 内容要点 |
+|---|---|
+| `/vendor/etc/selinux/vendor_property_contexts` | `sys.powerctl → powerctl_prop`、`vendor. → vendor_prop` |
+| `/vendor/etc/selinux/nonplat_property_contexts` | 注释占位 |
+| `/vendor/default.prop` | `ro.vendor.build.version.release=10` |
+| `/vendor/build.prop` | vendor brand/device/fingerprint + `ro.vndk.version=27` |
+
+目的：让 property 阶段不再报 "Couldn't load"，给 gsid 一个像样的 vendor，
+看能否消除 sys.powerctl 触发。
+
+#### 下周方向（按优先级）
+
+1. **编译验证本次 vendor 补全**：重编 boot → 刷入 → 抓日志，看
+   `Couldn't load property file` 是否消失、还是否 43ms 重启。
+2. **抓 `sys.powerctl` 的具体值**（决定性证据）：init 的 `property_changed()` 不打印它，
+   但有两条路可拿：
+   a. 内核 `SyS_reboot` hook 打印调用进程 + 用 `bpfTrace`/kprobe 抓 setprop；
+   b. 更简单——**在 GSI 的 `/system/build.prop` 或 ramdisk init.rc 里加
+      `on property:sys.powerctl=* /system/bin/...`**，但重启太快可能来不及；
+   c. 最稳：把 A10 init 的日志级别调高，或直接给 GSI 的 init 打 patch 让
+      `HandlePowerctlMessage` 打印 `shutdown_command`（下周若方便重做 GSI）。
+3. **如果确认是 gsid**：phh GSI 允许用 `ro.boot.init_rc` 指向自己的 init.rc，
+   可在其中 disable gsid，或提供最小 vendor 让 gsid 满足。
+4. 备用：核对 `/proc/device-tree/firmware/android/` 的 `compatible=android,firmware`
+   （AOSP `process_kernel_dt()` 要求这个值，不满足会跳过 DT 属性导入）。
 
 **设备现状**：停在 FASTBOOT MODE，序列号 `HFKCLB0146994`，可直接 fastboot 操作。
-boot 已刷最新版（含全部 3.5~3.7 修复），system 里是 LineageOS 17.1 MT6580 GSI。
+boot 已刷最新版（含 3.5~3.7 修复，但**不含今天新补的 vendor 内容，未编译**），
+system 里是 LineageOS 17.1 MT6580 GSI。
 
 ---
 

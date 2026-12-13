@@ -263,6 +263,53 @@ void _start(void)
 		hexline("[k5fs] nonplat_sepolicy.cil write=", (u32)(r < 0 ? -r : 0));
 	}
 
+	/* 2026-12-13 补全 vendor 内容。
+	 *
+	 * 日志证据：A10 init 起来后固定打印
+	 *   Could not read properties from '/vendor/etc/selinux/vendor_property_contexts'
+	 *   Could not read properties from '/vendor/etc/selinux/nonplat_property_contexts'
+	 *   Couldn't load property file '/vendor/default.prop'
+	 *   Couldn't load property file '/vendor/build.prop'
+	 * 然后 43ms 内 PID1 直接调 reboot(2)（SyS_reboot 栈 fee1dead）。
+	 * AOSP10 property_changed(): name=="sys.powerctl" → do_shutdown=true，
+	 * 下个循环立即 HandlePowerctlMessage→RebootSystem，不打日志。
+	 * GSI 镜像里 gsid 服务在 vendor 不成立时会 setprop sys.powerctl。
+	 * 所以把 vendor 侧这几个文件补齐，给出一个"像真机"的 vendor。 */
+	mkdir_("/vendor/etc/selinux");
+	if (sys5(SYS_open, (long)"/vendor/etc/selinux/vendor_property_contexts", 0, 0, 0, 0) < 0) {
+		/* 至少把 sys.powerctl 等关键 key 标上类型；其余规则沿用 plat 默认即可 */
+		r = write_file("/vendor/etc/selinux/vendor_property_contexts",
+			       "sys.powerctl            u:object_r:powerctl_prop:s0\n"
+			       "vendor.                 u:object_r:vendor_prop:s0\n",
+			       0644);
+		hexline("[k5fs] vendor_property_contexts write=", (u32)(r < 0 ? -r : 0));
+	}
+	if (sys5(SYS_open, (long)"/vendor/etc/selinux/nonplat_property_contexts", 0, 0, 0, 0) < 0) {
+		r = write_file("/vendor/etc/selinux/nonplat_property_contexts",
+			       "# k5: no nonplat vendor properties\n", 0644);
+		hexline("[k5fs] nonplat_property_contexts write=", (u32)(r < 0 ? -r : 0));
+	}
+	if (sys5(SYS_open, (long)"/vendor/default.prop", 0, 0, 0, 0) < 0) {
+		r = write_file("/vendor/default.prop",
+			       "# k5 vendor default props\n"
+			       "ro.vendor.build.version.release=10\n",
+			       0644);
+		hexline("[k5fs] vendor/default.prop write=", (u32)(r < 0 ? -r : 0));
+	}
+	if (sys5(SYS_open, (long)"/vendor/build.prop", 0, 0, 0, 0) < 0) {
+		r = write_file("/vendor/build.prop",
+			       "# k5 minimal vendor build.prop\n"
+			       "ro.vendor.build.version.release=10\n"
+			       "ro.vendor.build.version.sdk=29\n"
+			       "ro.vendor.build.fingerprint=Android/k5_vendor/k5:10/QQ3A.200805.001/k5:userdebug/test-keys\n"
+			       "ro.product.vendor.brand=Android\n"
+			       "ro.product.vendor.device=k5\n"
+			       "ro.product.vendor.manufacturer=k5\n"
+			       "ro.product.vendor.model=K5\n"
+			       "ro.vndk.version=27\n", 0644);
+		hexline("[k5fs] vendor/build.prop write=", (u32)(r < 0 ? -r : 0));
+	}
+
 	/* 补完文件再转只读，避免 A10 把 vendor 当可写分区反复折腾 eMMC。
 	 * MS_REMOUNT|MS_RDONLY；失败也不致命（fstab 里 vendor 不参与 mount_all）。 */
 	r = sys5(SYS_mount, (long)"/dev/block/mmcblk0p19", (long)"/vendor", (long)"ext4",
