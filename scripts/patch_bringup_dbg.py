@@ -72,6 +72,15 @@ def main():
         "kernel_init/free_initmem",
         applied,
     )
+    # mark_readonly() 内部同样是 stop_machine(__mark_rodata_ro)，
+    # 和 fix_kernmem_perms 一个毛病，这里一并跳过。
+    src = rep(
+        src,
+        "\tmark_readonly();\n",
+        "\t/* K5: 跳过 mark_readonly()，内部也是 stop_machine */\n",
+        "kernel_init/skip mark_readonly",
+        applied,
+    )
 
     # 3) console open 之后
     src = rep(
@@ -130,10 +139,24 @@ def main():
     p2 = kdir / "arch" / "arm" / "mm" / "init.c"
     if p2.is_file():
         s2 = p2.read_text(encoding="utf-8", errors="replace")
+        # v12 实测（已经 -d DEBUG_RODATA 而且 CI 硬校验通过）仍然停在
+        # "K5DBG2: fix_kernmem_perms" 之后一个字节都不吐 —— 说明要么配置没真关掉，
+        # 要么这段 stop_machine 在这台机器上就是不走。两种都用一个办法绕过，
+        # 同时把编译期的真实状态打出来，一次构建就能分清是哪个。
         s2 = rep(
             s2,
-            "void free_initmem(void)\n"
-            "{\n"
+            "void free_initmem(void)\n{\n",
+            "void free_initmem(void)\n{\n"
+            "#ifdef CONFIG_DEBUG_RODATA\n"
+            f"\tpr_emerg(\"{MARK}2: DEBUG_RODATA=ON\\n\");\n"
+            "#else\n"
+            f"\tpr_emerg(\"{MARK}2: DEBUG_RODATA=OFF\\n\");\n"
+            "#endif\n",
+            "arm/mm/init.c 打印 DEBUG_RODATA 状态",
+            applied2,
+        )
+        s2 = rep(
+            s2,
             "\tfix_kernmem_perms();\n"
             "\tfree_tcmmem();\n"
             "\n"
@@ -141,8 +164,6 @@ def main():
             "\tif (!machine_is_integrator() && !machine_is_cintegrator())\n"
             "\t\tfree_initmem_default(-1);\n"
             "}\n",
-            "void free_initmem(void)\n"
-            "{\n"
             f"\tpr_emerg(\"{MARK}2: fix_kernmem_perms\\n\");\n"
             "\tfix_kernmem_perms();\n"
             f"\tpr_emerg(\"{MARK}2: free_tcmmem\\n\");\n"
@@ -156,6 +177,15 @@ def main():
             f"\tpr_emerg(\"{MARK}2: free_initmem done\\n\");\n"
             "}\n",
             "arm/mm/init.c free_initmem",
+            applied2,
+        )
+        # 无论上面的宏是 ON 还是 OFF，都不再调用它 —— bring-up 阶段内核 text
+        # 是不是只读完全不重要，能不能起来才重要。
+        s2 = rep(
+            s2,
+            "\tfix_kernmem_perms();\n",
+            "\t/* K5: 跳过 fix_kernmem_perms()，内部 stop_machine 在 K5 上永久挂住 */\n",
+            "arm/mm/init.c 跳过 fix_kernmem_perms",
             applied2,
         )
         p2.write_text(s2, encoding="utf-8")
