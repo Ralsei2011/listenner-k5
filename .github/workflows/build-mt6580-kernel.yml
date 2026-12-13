@@ -260,7 +260,7 @@ jobs:
                   else:
                       print("  OK 体积符合完整设备树特征（含 SoC 描述）")
                   # bootargs / stdout-path 必须真的编进 dtb，否则刷上去还是瞎的
-                  for needle in (b"console=ttyS0,921600n8", b"serial0:921600n8", b"bootopt=64S3",
+                  for needle in (b"console=ttyS0,921600n8", b"bootopt=64S3",
                                  b"earlycon=uart8250,mmio32,0x11005000", b"keep_bootcon",
                                  b"atag,videolfb-fb_base"):
                       if needle in b:
@@ -268,6 +268,15 @@ jobs:
                       else:
                           print("  !! dtb 里没有 " + needle.decode())
                           ok = False
+                  # 逗号陷阱：earlycon 后面一旦跟了 ",921600n8"，8250_early 就会走
+                  # init_port() 用 BASE_BAUD*16 重算分频，算出 divisor=0 把 UART
+                  # 写死（实测吐出 130 个 0x80）。stdout-path 带波特率同理。
+                  for bad in (b"earlycon=uart8250,mmio32,0x11005000,",
+                              b"serial0:921600", b"serial0:115200"):
+                      if bad in b:
+                          print("  !! 致命：dtb 里出现 " + bad.decode() + " —— 分频会被算成 0")
+                          ok = False
+                  print("  OK earlycon / stdout-path 均未指定波特率")
                   # fb 基址必须是 LK 实际给出的 0x9FB00000（串口日志实测），
                   # 写错会让内核在可用内存里画图，直接踩坏内核自己。
                   # DTB 里的 cell 是大端：0x9FB00000 -> 9f b0 00 00

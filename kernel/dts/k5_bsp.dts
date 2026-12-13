@@ -60,15 +60,25 @@
 	 *     2 = "永远不关 UART 打印"。LK 的 cmdline 里带着
 	 *     printk.disable_uart=1（名字不同、本树不解析，但保险起见压住）。
 	 *   - ignore_loglevel：不管 loglevel 怎么设，全都打出来。
+	 *
+	 * ！！earlycon 这里**绝对不能写波特率**，这是第一次刷机血的教训：
+	 * 8250_early.c 的 early_serial8250_setup() 里，
+	 *     if (!device->baud) { 只屏蔽中断，保持 LK 配好的分频 }
+	 *     else                { init_port() 用 uartclk=BASE_BAUD*16 重算分频 }
+	 * 而 uartclk 被固定成 1843200，算 921600 得到
+	 *     DIV_ROUND_CLOSEST(1843200, 16*921600) = 0
+	 * DLL/DLM 全写 0，UART 直接废掉（实测吐出来是 130 个 0x80），
+	 * 而且 init_port 还会把 FCR 清零、MCR 改成 0x3。
+	 * LK 早就在 921600 上了（LOG_COM BAUD: 921600），内核一个字都别动。
 	 */
-	bootargs = "console=ttyS0,921600n8 earlycon=uart8250,mmio32,0x11005000,921600n8 keep_bootcon ignore_loglevel disable_uart=2 loglevel=8 root=/dev/ram bootopt=64S3,32S1,32S1";
+	bootargs = "console=ttyS0,921600n8 earlycon=uart8250,mmio32,0x11005000 keep_bootcon ignore_loglevel disable_uart=2 loglevel=8 root=/dev/ram bootopt=64S3,32S1,32S1";
 
 	/*
-	 * DT 的 stdout-path 留着做双保险（4.9 这棵树确实实现了
-	 * early_init_dt_scan_chosen_stdout），但即使它失效，上面显式的
-	 * earlycon= 也已经把早期控制台拉起来了。
+	 * DT 的 stdout-path 留着做双保险，但同样不能带 ":921600n8" ——
+	 * 那条路径最终也会调用同一个 early_serial8250_setup()，带波特率一样会被
+	 * init_port() 重算分频。这里只写别名，让它沿用 LK 的设置。
 	 */
-	stdout-path = "serial0:921600n8";
+	stdout-path = "serial0";
 
 	/*
 	 * 显示参数。这三个值必须和 LK 实测一致，否则内核会跑到别的地方画图：
