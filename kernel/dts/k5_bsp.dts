@@ -34,6 +34,29 @@
 
 /* chosen */
 &chosen {
+	/*
+	 * 串口控制台。原厂 3.10 内核里挖出来的内建 cmdline 是：
+	 *   console=tty0 console=ttyMT0,921600n1 root=/dev/ram
+	 *   initrd=0x84000000,0x400000 loglevel=8
+	 * 但 k80 的 defconfig 把 CONFIG_CMDLINE 指到 ttyMT3（那是 k80 自己的板子），
+	 * 而且 4.9 树里没有 ttyMT 驱动，8250_mtk 的节点名是 ttyS*，所以这里直接把
+	 * bootargs 写进 chosen，绕开 CONFIG_CMDLINE 的坑：
+	 *   - console=ttyS0,921600n8 ：8250_mtk 注册的第 0 个口（0x11005000）
+	 *   - earlycon（配合下面的 stdout-path）：decompressor 之后立刻出字，
+	 *     不依赖 8250 probe 成功，也不依赖 ttyS 的序号对不对
+	 *   - bootopt=64S3,32S1,32S1 ：原厂 LK 的 cmdline 只有这一项，MTK 的
+	 *     mtk_boot_common 要靠它选 CPU/电压表，丢了会挂
+	 */
+	bootargs = "console=ttyS0,921600n8 earlycon loglevel=8 root=/dev/ram bootopt=64S3,32S1,32S1";
+
+	/*
+	 * 早期控制台的端口靠 stdout-path 找，格式 <alias>:<波特率><校验><位>。
+	 * 用裸 earlycon 而不是 earlycon=mtk8250,0x11005000,... —— 4.9 的
+	 * setup_earlycon() 走名字匹配时不带 membase，8250_mtk 的 early setup
+	 * 会直接返回 -ENODEV。
+	 */
+	stdout-path = "serial0:921600n8";
+
 	/* fpga may has no lk, we need to specify display info here */
 	/* fb buffer is reserved using this dts by memory node above */
 	atag,videolfb-fb_base = <0x9D800000>;
@@ -41,6 +64,25 @@
 	atag,videolfb-fps= <6000>;
 	atag,videolfb-vramSize= <0x00400000>;
 	atag,videolfb-lcmname= "st7701s_wvga_boeips24";
+};
+
+/*
+ * 调试串口。K5 实测就落在 GPIO77/78，pinfunc 里这两个脚的模式 1 是
+ * URXD1 / UTXD1（另有一组备用脚 GPIO11/12 也是同样功能）。
+ * mt6580.dtsi 里 uart0/uart1 默认都是 status = "disabled"，不打开的话内核
+ * 根本不会注册任何 ttyS，console= 就无处可依 —— 上一版内核刷进去必然全黑。
+ *
+ * 这里显式不配 pinctrl：LK 已经把这两根脚 mux 成 UART、并按 921600 配好
+ * 分频，内核不要去动它最稳（动了反而可能把 LK 的配置冲掉）。
+ */
+/ {
+	aliases {
+		serial0 = &uart0;
+	};
+};
+
+&uart0 {
+	status = "okay";
 };
 
 &bus {

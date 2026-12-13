@@ -129,6 +129,16 @@ jobs:
               -e CONFIG_BUILD_ARM_APPENDED_DTB_IMAGE \
               -e CONFIG_ARM_APPENDED_DTB \
               -e CONFIG_ARM_ATAG_DTB_COMPAT
+            # 串口控制台。k80 的 defconfig 里 8250 一个都没开（只有 MTK 自己的
+            # CONFIG_MTK_SERIAL），板级 dts 也没 enable uart0，内建 CMDLINE 还指向
+            # ttyMT3 —— 这版内核就算 boot 起来，UART 上也一个字都不会有。
+            # K5 的原厂内建 cmdline 是 console=ttyMT0,921600n1，4.9 树里 8250_mtk
+            # 注册出来叫 ttyS0，所以这里补上 8250 + console + earlycon。
+            scripts/config --file out/.config \
+              -e SERIAL_8250 -e SERIAL_8250_CONSOLE -e SERIAL_8250_MT6577 \
+              -e SERIAL_EARLYCON --set-val SERIAL_8250_NR_UARTS 4 \
+              --set-val SERIAL_8250_RUNTIME_UARTS 4 \
+              --set-str CMDLINE ""
           fi
           # K5 分区表里没有 dtbo 分区，overlay 模式生成的 dtb 无法被加载，
           # 且 DTBO_FEATURE=y 会让 k5_bsp.dts 走 /plugin/ 分支（只编出 overlay
@@ -141,7 +151,7 @@ jobs:
           # 配置写进 build.log 一起回传，否则 node 上只能看到 make 的输出
           {
             echo "===== 关键配置 ====="
-            grep -E 'CONFIG_CUSTOM_KERNEL_LCM|CONFIG_LCM_(WIDTH|HEIGHT)|CONFIG_MTK_PLATFORM|CONFIG_MTK_LCM=|CONFIG_BUILD_ARM_APPENDED_DTB|CONFIG_ARM_APPENDED_DTB|CONFIG_ARM_ATAG_DTB_COMPAT|CONFIG_MTK_DTBO|CONFIG_ARCH_MTK_PROJECT|CONFIG_TOUCHSCREEN_MTK_(FOCALTECH_TS|GT1151)' \
+            grep -E 'CONFIG_CUSTOM_KERNEL_LCM|CONFIG_LCM_(WIDTH|HEIGHT)|CONFIG_MTK_PLATFORM|CONFIG_MTK_LCM=|CONFIG_BUILD_ARM_APPENDED_DTB|CONFIG_ARM_APPENDED_DTB|CONFIG_ARM_ATAG_DTB_COMPAT|CONFIG_MTK_DTBO|CONFIG_ARCH_MTK_PROJECT|CONFIG_TOUCHSCREEN_MTK_(FOCALTECH_TS|GT1151)|CONFIG_SERIAL_(8250|CORE|EARLYCON)|CONFIG_CMDLINE' \
               out/.config || echo "(无匹配)"
             echo "===== autoconf 里的 DTBO 宏 ====="
             if [ -f include/generated/autoconf.h ]; then
@@ -170,7 +180,16 @@ jobs:
             grep -E 'CONFIG_CUSTOM_KERNEL_LCM' out/.config || true
             exit 1
           fi
-          echo "[ci] 配置校验通过：DTBO=off, LCM 480x640, 面板=st7701s_wvga_boeips24"
+          # 串口：8250 + console 必须在，否则 UART 上不会有任何输出，
+          # 刷进去只能看到一个黑屏 + 一片安静的串口，没法调试。
+          for k in SERIAL_8250 SERIAL_8250_CONSOLE SERIAL_8250_MT6577 SERIAL_EARLYCON; do
+            if ! grep -q "^CONFIG_$k=y" out/.config; then
+              echo "::error::CONFIG_$k 未启用，串口控制台起不来"
+              grep -E '^CONFIG_SERIAL|^# CONFIG_SERIAL' out/.config || true
+              exit 1
+            fi
+          done
+          echo "[ci] 配置校验通过：DTBO=off, LCM 480x640, 面板=st7701s_wvga_boeips24, 串口=ttyS0/921600"
 
       - name: 9. 编译 zImage-dtb（内核 + K5 设备树）
         run: |
@@ -218,6 +237,13 @@ jobs:
                       ok = False
                   else:
                       print("  OK 体积符合完整设备树特征（含 SoC 描述）")
+                  # bootargs / stdout-path 必须真的编进 dtb，否则刷上去还是瞎的
+                  for needle in (b"console=ttyS0,921600n8", b"serial0:921600n8", b"bootopt=64S3"):
+                      if needle in b:
+                          print("  bootargs 含 " + needle.decode())
+                      else:
+                          print("  !! dtb 里没有 " + needle.decode())
+                          ok = False
           else:
               print("k5_bsp.dtb 不存在"); ok = False
 
@@ -270,6 +296,59 @@ jobs:
           print(f"total={len(d)}")
           PY
           } >> build.log 2>&1 || true
+
+      # Artifacts 必须登录 GitHub 才能下载，而且是个 zip。这里额外把 boot-6580.img
+      # 挂到 fixed tag 的 release 上，得到一个免登录直链：
+      #   https://github.com/Ralsei2011/listenner-k5/releases/download/k5-ci/boot-6580.img
+      - name: "10.5 把 boot.img 发布成免登录直链（release 标签 k5-ci）"
+        if: hashFiles('boot-6580.img') != ''
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          python3 - <<'PY'
+          import json, os, urllib.error, urllib.request
+
+          tok = os.environ["GITHUB_TOKEN"]
+          repo = os.environ["GITHUB_REPOSITORY"]
+          API = f"https://api.github.com/repos/{repo}"
+          TAG = "k5-ci"
+          IMG = "boot-6580.img"
+          H = {"Authorization": "Bearer " + tok, "Accept": "application/vnd.github+json",
+               "User-Agent": "ci"}
+
+          def call(method, url, body=None, raw=None, ctype="application/json"):
+              data = raw if raw is not None else (json.dumps(body).encode() if body is not None else None)
+              h = dict(H)
+              if data is not None:
+                  h["Content-Type"] = ctype
+              req = urllib.request.Request(url, data=data, method=method, headers=h)
+              try:
+                  with urllib.request.urlopen(req, timeout=180) as r:
+                      return r.status, json.loads(r.read().decode() or "{}")
+              except urllib.error.HTTPError as e:
+                  return e.code, {"err": e.read().decode()[:200]}
+
+          s, rel = call("GET", f"{API}/releases/tags/{TAG}")
+          if s != 200:
+              s, rel = call("POST", f"{API}/releases", {
+                  "tag_name": TAG, "name": "K5 CI boot.img",
+                  "body": "流水线自动覆盖，只有最新一次构建的 boot-6580.img。",
+                  "prerelease": True})
+              print("建 release:", s, rel.get("id") if s < 300 else rel)
+
+          rid = rel.get("id")
+          if not rid:
+              raise SystemExit("拿不到 release id")
+          for a in rel.get("assets", []):
+              if a["name"] == IMG:
+                  call("DELETE", f"{API}/releases/assets/{a['id']}")
+          data = open(IMG, "rb").read()
+          s, up = call("POST",
+                       f"https://uploads.github.com/repos/{repo}/releases/{rid}/assets?name={IMG}",
+                       raw=data, ctype="application/octet-stream")
+          print("上传:", s, up.get("browser_download_url", up))
+          print("直链: https://github.com/%s/releases/download/%s/%s" % (repo, TAG, IMG))
+          PY
 
       - name: 11. 回传编译摘要到 _ci-logs 分支
         if: always()
