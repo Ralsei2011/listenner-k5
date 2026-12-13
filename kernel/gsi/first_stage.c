@@ -8,18 +8,25 @@
  *   真正的 first-stage init 是每台设备自己的 ramdisk 里那份静态程序，phh 的
  *   GSI 里不带（GT 上也不应该有）。
  *
- *   所以这里写一个最小替代：不用 libc，纯 ARM EABI 系统调用，
- *   静态链接，几百字节。它只做 first-stage 必须做的事：
- *     1. 起 tmpfs /dev、devpts、proc、sysfs、selinuxfs
- *     2. 挂 /system（/dev/block/mmcblk0p18，只读 ext4）
- *     3. 建 /dev/console、/dev/null 并把标准输入输出接上
+ *   所以这里写一个最小替代：不用 libc，纯 ARM EABI 系统调用，静态链接。
+ *   它只做 first-stage 必须做的事：
+ *     1. 起 /dev（devtmpfs，失败则 tmpfs + 手工 mknod）
+ *     2. 挂 proc / sysfs / selinuxfs
+ *     3. 挂 /system = /dev/block/mmcblk0p18（只读 ext4）
  *     4. execve("/system/bin/init", {"init", "selinux_setup"})
  *   之后 A10 的 init 自己会加载 SELinux 策略、再 exec 成 second_stage，
  *   然后按 ramdisk 里的 fstab.mt6580 挂 /data /cache /metadata。
  *
+ * 2026-12-13 实测踩过的两个坑（都写进代码里了）：
+ *   - /dev/console 被 LK 的 console=tty0 抢走，用户态写它等于写黑洞，
+ *     必须直接打开 /dev/ttyS0；另写一份到 /dev/kmsg 双保险。
+ *   - 没有 devtmpfs 时 /dev 里连块设备节点都没有，mount 直接 ENOENT(-2)，
+ *     所以 system 的节点要自己 mknod（mmcblk0p18 = 179:18）。
+ *
  * 编译（CI 里用内核同一套交叉工具链，不链接任何库）：
- *   arm-linux-androideabi-gcc -static -nostdlib -ffreestanding -no-pie \
- *       -march=armv7-a -marm -O2 -Wl,-e,_start -o first_stage_init first_stage.c
+ *   gcc -c -std=gnu99 -O2 -march=armv7-a -marm -ffreestanding -fno-pic \
+ *       -fno-builtin -fno-unwind-tables -fno-asynchronous-unwind-tables
+ *   ld -static -e _start -Ttext=0x8000
  */
 
 typedef unsigned int u32;
@@ -28,14 +35,22 @@ typedef unsigned int u32;
 #define SYS_write       4
 #define SYS_open        5
 #define SYS_close       6
+#define SYS_execve     11
 #define SYS_mknod      14
 #define SYS_mount      21
-#define SYS_dup2       63
 #define SYS_mkdir      39
-#define SYS_execve     11
+#define SYS_dup2       63
 #define SYS_reboot     88
 
 #define MS_RDONLY       1
+#define S_IFCHR     0020000
+#define S_IFBLK     0060000
+
+/* 老式 dev_t 编码：major<<8 | minor */
+#define DEV_MMCBLK0         ((179u << 8) | 0u)
+#define DEV_SYSTEM_P18      ((179u << 8) | 18u)   /* system 分区 */
+#define DEV_CONSOLE         ((5u << 8) | 1u)
+#define DEV_NULL            ((1u << 8) | 3u)
 
 static inline long sys5(long n, long a, long b, long c, long d, long e)
 {
@@ -60,132 +75,128 @@ static long slen(const char *s)
 	return n;
 }
 
-static long g_out = -1;   /* 串口输出 fd（ttyS0 优先） */
-static long g_kmsg = -1;  /* 后备：/dev/kmsg，内容会以内核日志形式上串口 */
+static long g_out = -1;   /* 串口（ttyS0） */
+static long g_kmsg = -1;  /* 后备：内核日志 */
+
+static void wr(long fd, const char *s, long n)
+{
+	if (fd >= 0)
+		sys5(SYS_write, fd, (long)s, n, 0, 0);
+}
+
+/* 一行输出 = 一次 write，尽量减少和内核 printk 的交叉（同一个串口） */
+static void say(const char *s)
+{
+	long n = slen(s);
+	wr(g_out, s, n);
+	wr(g_kmsg, s, n);
+}
+
+static void hexline(const char *tag, u32 v)
+{
+	char b[64];
+	long i = 0;
+	while (*tag && i < 40)
+		b[i++] = *tag++;
+	b[i++] = '0';
+	b[i++] = 'x';
+	for (int k = 0; k < 8; k++) {
+		u32 nib = (v >> (28 - 4 * k)) & 0xf;
+		b[i++] = (char)(nib < 10 ? '0' + nib : 'a' + nib - 10);
+	}
+	b[i++] = '\n';
+	b[i] = '\0';
+	say(b);
+}
 
 static void out_open(void)
 {
 	long fd;
 
-	/* 为什么 ttyS0 排在 /dev/console 前面：
-	 * LK 的 cmdline 里带着 console=tty0 console=ttyMT0,921600n1，而内核
-	 * 的 /dev/console 只对应"首选 console"，实测被 tty0 抢走了 ——
-	 * 写 /dev/console 等于写进虚拟终端，没 fbcon 就一个字都看不见。
-	 * 内核自己的 printk 会往**所有** console 打，所以我们才能看到内核日志。
-	 * 结论：用户态要看到东西，必须直接打开 ttyS0。 */
-	fd = sys5(SYS_open, (long)"/dev/ttyS0", 2 /*O_RDWR*/, 0, 0, 0);
-	if (fd < 0)
-		fd = sys5(SYS_open, (long)"/dev/ttyMT0", 2, 0, 0, 0);
+	fd = sys5(SYS_open, (long)"/dev/ttyS0", 2, 0, 0, 0);
 	if (fd < 0)
 		fd = sys5(SYS_open, (long)"/dev/console", 2, 0, 0, 0);
-
 	if (fd >= 0) {
 		sys5(SYS_dup2, fd, 1, 0, 0, 0);
 		sys5(SYS_dup2, fd, 2, 0, 0, 0);
 		g_out = fd;
 	}
-
-	/* 不管上面成不成，再开一个 kmsg —— 双保险 */
-	g_kmsg = sys5(SYS_open, (long)"/dev/kmsg", 1 /*O_WRONLY*/, 0, 0, 0);
+	g_kmsg = sys5(SYS_open, (long)"/dev/kmsg", 1, 0, 0, 0);
 	if (g_kmsg < 0)
 		g_kmsg = sys5(SYS_open, (long)"/dev/kmsg", 2, 0, 0, 0);
 }
 
-static void puts_(const char *s)
+static long do_mount(const char *src, const char *dir, const char *fs,
+		     u32 flags)
 {
-	long n = slen(s);
-	if (g_out >= 0)
-		sys5(SYS_write, g_out, (long)s, n, 0, 0);
-	if (g_kmsg >= 0)
-		sys5(SYS_write, g_kmsg, (long)s, n, 0, 0);
-}
-
-static void puthex(u32 v)
-{
-	char b[11];
-	b[0] = '0';
-	b[1] = 'x';
-	for (int i = 0; i < 8; i++) {
-		u32 nib = (v >> (28 - 4 * i)) & 0xf;
-		b[2 + i] = (char)(nib < 10 ? '0' + nib : 'a' + nib - 10);
-	}
-	b[10] = '\0';
-	puts_(b);
-}
-
-/* 失败只打印，不中断：某一步失败（比如重复挂载）不该让整机起不来 */
-static void try_mount(const char *src, const char *dir, const char *fstype,
-		      u32 flags, const char *data)
-{
-	long r = sys5(SYS_mount, (long)src, (long)dir, (long)fstype,
-		      (long)flags, (long)data);
-	if (r < 0) {
-		puts_("[k5fs] mount 失败 ");
-		puts_(dir);
-		puts_(" err=");
-		puthex((u32)(-r));
-		puts_("\n");
-	}
+	return sys5(SYS_mount, (long)src, (long)dir, (long)fs, (long)flags,
+		    (long)"");
 }
 
 static void mkdir_(const char *p)
 {
-	if (sys5(SYS_mkdir, (long)p, 0755, 0, 0, 0) < 0) {
-		/* EEXIST 正常，忽略 */
-	}
+	sys5(SYS_mkdir, (long)p, 0755, 0, 0, 0);
 }
 
-/* old dev_t 编码：major<<8 | minor */
 static void mknod_(const char *p, u32 mode, u32 dev)
 {
 	if (sys5(SYS_mknod, (long)p, mode, dev, 0, 0) < 0) {
-		puts_("[k5fs] mknod 失败 ");
-		puts_(p);
-		puts_("\n");
+		say("[k5fs] mknod failed: ");
+		say(p);
+		say("\n");
 	}
 }
 
 void _start(void)
 {
-	/* 1. 先把 /dev 和控制台弄起来，再干别的。
-	 *    优先 devtmpfs：内核会把 /dev/console、/dev/null、/dev/ttyS0 都建好，
-	 *    不用我们猜设备号。挂不上再退回 tmpfs + mknod。 */
+	long r;
+
+	/* ---- 1. /dev ---- */
 	mkdir_("/dev");
-	if (sys5(SYS_mount, (long)"devtmpfs", (long)"/dev", (long)"devtmpfs",
-		 (long)0, (long)"") < 0) {
-		try_mount("tmpfs", "/dev", "tmpfs", 0, "mode=0755");
-		mknod_("/dev/console", 020600, (5u << 8) | 1u);
-		mknod_("/dev/null", 020666, (1u << 8) | 3u);
+	r = do_mount("devtmpfs", "/dev", "devtmpfs", 0);
+	if (r < 0) {
+		say("[k5fs] devtmpfs failed, fallback to tmpfs\n");
+		do_mount("tmpfs", "/dev", "tmpfs", 0);
 	}
 	out_open();
+	say("[k5fs] first-stage init up\n");
+	hexline("[k5fs] devtmpfs result=", (u32)(r < 0 ? -r : 0));
 
-	puts_("[k5fs] first-stage init 启动（静态，无 libc）\n");
-	puts_("[k5fs] 输出通道 fd=");
-	puthex((u32)g_out);
-	puts_("\n");
-
-	/* 2. 其余基础文件系统 */
+	/* 没有 devtmpfs 时 /dev 里连块设备都没有，mount 会 ENOENT。
+	 * 节点自己建：mmcblk0 = 179:0，system = mmcblk0p18 = 179:18。
+	 * 已存在时 mknod 返回 EEXIST，无害。 */
+	mkdir_("/dev/block");
+	mknod_("/dev/block/mmcblk0", S_IFBLK | 0600, DEV_MMCBLK0);
+	mknod_("/dev/block/mmcblk0p18", S_IFBLK | 0600, DEV_SYSTEM_P18);
 	mkdir_("/dev/pts");
-	try_mount("devpts", "/dev/pts", "devpts", 0, "mode=0620");
+	do_mount("devpts", "/dev/pts", "devpts", 0);
 	mkdir_("/proc");
-	try_mount("proc", "/proc", "proc", 0, "");
+	do_mount("proc", "/proc", "proc", 0);
 	mkdir_("/sys");
-	try_mount("sysfs", "/sys", "sysfs", 0, "");
+	do_mount("sysfs", "/sys", "sysfs", 0);
 	mkdir_("/sys/fs/selinux");
-	try_mount("selinuxfs", "/sys/fs/selinux", "selinuxfs", 0, "");
+	r = do_mount("selinuxfs", "/sys/fs/selinux", "selinuxfs", 0);
+	hexline("[k5fs] selinuxfs result=", (u32)(r < 0 ? -r : 0));
 
-	/* 3. /system：整个流程的关键一步，system 分区 = mmcblk0p18 */
+	/* ---- 2. /system ---- */
 	mkdir_("/system");
-	try_mount("/dev/block/mmcblk0p18", "/system", "ext4", MS_RDONLY, "");
-	/* 挂上了就能看到 /system/bin/init 在不在，这条日志很关键 */
-	if (sys5(SYS_open, (long)"/system/bin/init", 0 /*O_RDONLY*/, 0, 0, 0) >= 0)
-		puts_("[k5fs] /system 已挂载，/system/bin/init 存在\n");
-	else
-		puts_("[k5fs] 警告：/system 挂载后仍找不到 /system/bin/init\n");
+	r = do_mount("/dev/block/mmcblk0p18", "/system", "ext4", MS_RDONLY);
+	if (r < 0) {
+		hexline("[k5fs] MOUNT /system FAILED err=", (u32)(-r));
+		/* 退一步：不指定 fstype，让内核自己认 */
+		r = do_mount("/dev/block/mmcblk0p18", "/system", "", MS_RDONLY);
+		hexline("[k5fs] retry (auto fstype) err=", (u32)(r < 0 ? -r : 0));
+	} else {
+		say("[k5fs] /system mounted (ext4 ro)\n");
+	}
 
-	/* 4. 交给 A10 的 init：selinux_setup 会加载 /system/etc/selinux 的策略，
-	 *    然后自己 re-exec 成 second_stage，读 /system/etc/init/hw/init.rc。 */
-	puts_("[k5fs] exec /system/bin/init selinux_setup\n");
+	if (sys5(SYS_open, (long)"/system/bin/init", 0, 0, 0, 0) >= 0)
+		say("[k5fs] /system/bin/init found\n");
+	else
+		say("[k5fs] /system/bin/init NOT found\n");
+
+	/* ---- 3. 交给 A10 的 init ---- */
+	say("[k5fs] exec /system/bin/init selinux_setup\n");
 
 	static char a0[] = "/system/bin/init";
 	static char a1[] = "selinux_setup";
@@ -195,14 +206,11 @@ void _start(void)
 	static char *argv[] = { a0, a1, 0 };
 	static char *envp[] = { e0, e1, e2, 0 };
 
-	long r = sys5(SYS_execve, (long)a0, (long)argv, (long)envp, 0, 0);
+	r = sys5(SYS_execve, (long)a0, (long)argv, (long)envp, 0, 0);
+	hexline("[k5fs] EXEC FAILED err=", (u32)(-r));
 
-	/* execve 都失败了，只剩重启这一条路。把 errno 打出来：
-	 * -2=ENOENT（解释器或文件不存在） -8=ENOEXEC（格式不对） -13=EACCES */
-	puts_("[k5fs] exec /system/bin/init 失败 err=");
-	puthex((u32)(-r));
-	puts_("，稍后重启\n");
-	for (volatile u32 i = 0; i < 200000000u; i++)
+	/* execve 都失败了，只剩重启这一条路（-2 ENOENT / -8 ENOEXEC / -13 EACCES） */
+	for (volatile u32 i = 0; i < 100000000u; i++)
 		;
 	sys5(SYS_reboot, 0xfee1dead, 672274793, 0x1234567, 0, 0);
 
