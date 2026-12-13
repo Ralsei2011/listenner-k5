@@ -116,12 +116,28 @@
 		serial0 = &uart0;
 	};
 
+	/*
+	 * 2026-12-13 第二轮：这里故意 disabled，不给 8250 驱动 probe 的机会。
+	 *
+	 * 原因：8250_mtk 的 set_termios 会按 port->uartclk 重算分频
+	 * （>576000 时 quot = ceil(uartclk / (256*baud))，再写 HIGHS 寄存器），
+	 * 而 uartclk 来自 clk_get_rate(devm_clk_get("baud")) —— 这棵树是
+	 * CONFIG_MTK_CLKMGR 老时钟框架（没有 COMMON_CLK），clk_get_rate 很
+	 * 可能拿不到真实频率甚至返回 0。一旦驱动把 console 抢过去，就会在
+	 * LK 已经配好的 921600 上再写一遍分频，把输出变成乱码 —— 这正是
+	 * 上一版 earlycon 带波特率时踩的同一个坑。
+	 *
+	 * earlycon 只需要 reg + compatible，完全不看 status，也不需要时钟，
+	 * 所以关掉节点后早期日志照样能一字不差地打出来，而且没有任何驱动
+	 * 会来改 UART 寄存器。等确认内核能过 early boot，再单独解决
+	 * ttyMT/ttyS 的时钟问题（那时可以走 adb，不需要串口）。
+	 */
 	uart0: serial@11005000 {
 		compatible = "mediatek,mt6580-uart", "mediatek,mt6577-uart";
 		reg = <0 0x11005000 0 0x400>;
 		interrupts = <GIC_SPI 44 IRQ_TYPE_LEVEL_LOW>;
 		clock-frequency = <26000000>;
-		status = "okay";
+		status = "disabled";
 	};
 };
 
