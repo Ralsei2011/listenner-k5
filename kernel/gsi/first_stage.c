@@ -26,6 +26,7 @@ typedef unsigned int u32;
 
 #define SYS_exit        1
 #define SYS_write       4
+#define SYS_open        5
 #define SYS_close       6
 #define SYS_mknod      14
 #define SYS_mount      21
@@ -111,11 +112,24 @@ static void mknod_(const char *p, u32 mode, u32 dev)
 
 void _start(void)
 {
-	puts_("[k5fs] first-stage init 启动\n");
-
-	/* 1. 基础文件系统。注意顺序：/dev 必须是 tmpfs，后面才能 mknod */
+	/* 1. 先把 /dev 和控制台建起来，再干别的 —— 顺序很重要：
+	 *    fd 1 在控制台打开之前是无效的，早打印等于白打印。 */
 	mkdir_("/dev");
 	try_mount("tmpfs", "/dev", "tmpfs", 0, "mode=0755");
+	mknod_("/dev/console", 020600, (5u << 8) | 1u);
+	mknod_("/dev/null", 020666, (1u << 8) | 3u);
+	long fd = sys5(SYS_open, (long)"/dev/console", 2 /*O_RDWR*/, 0, 0, 0);
+	if (fd >= 0) {
+		sys5(SYS_dup2, fd, 0, 0, 0, 0);
+		sys5(SYS_dup2, fd, 1, 0, 0, 0);
+		sys5(SYS_dup2, fd, 2, 0, 0, 0);
+		if (fd > 2)
+			sys5(SYS_close, fd, 0, 0, 0, 0);
+	}
+
+	puts_("[k5fs] first-stage init 启动（静态，无 libc）\n");
+
+	/* 2. 其余基础文件系统 */
 	mkdir_("/dev/pts");
 	try_mount("devpts", "/dev/pts", "devpts", 0, "mode=0620");
 	mkdir_("/proc");
@@ -125,22 +139,14 @@ void _start(void)
 	mkdir_("/sys/fs/selinux");
 	try_mount("selinuxfs", "/sys/fs/selinux", "selinuxfs", 0, "");
 
-	/* 2. /system：这是整个流程的关键一步，system 分区 = mmcblk0p18 */
+	/* 3. /system：整个流程的关键一步，system 分区 = mmcblk0p18 */
 	mkdir_("/system");
 	try_mount("/dev/block/mmcblk0p18", "/system", "ext4", MS_RDONLY, "");
-
-	/* 3. 控制台。LMK/init 都假设 /dev/console 存在 */
-	mknod_("/dev/console", 020600, (5u << 8) | 1u);
-	mknod_("/dev/null", 020666, (1u << 8) | 3u);
-
-	long fd = sys5(SYS_open, (long)"/dev/console", 2 /*O_RDWR*/, 0, 0, 0);
-	if (fd >= 0) {
-		sys5(SYS_dup2, fd, 0, 0, 0, 0);
-		sys5(SYS_dup2, fd, 1, 0, 0, 0);
-		sys5(SYS_dup2, fd, 2, 0, 0, 0);
-		if (fd > 2)
-			sys5(SYS_close, fd, 0, 0, 0, 0);
-	}
+	/* 挂上了就能看到 /system/bin/init 在不在，这条日志很关键 */
+	if (sys5(SYS_open, (long)"/system/bin/init", 0 /*O_RDONLY*/, 0, 0, 0) >= 0)
+		puts_("[k5fs] /system 已挂载，/system/bin/init 存在\n");
+	else
+		puts_("[k5fs] 警告：/system 挂载后仍找不到 /system/bin/init\n");
 
 	/* 4. 交给 A10 的 init：selinux_setup 会加载 /system/etc/selinux 的策略，
 	 *    然后自己 re-exec 成 second_stage，读 /system/etc/init/hw/init.rc。 */
@@ -157,7 +163,7 @@ void _start(void)
 	sys5(SYS_execve, (long)a0, (long)argv, (long)envp, 0, 0);
 
 	/* execve 都失败了，只剩重启这一条路 */
-	puts_("[k5fs] exec /system/bin/init 失败，5 秒后重启\n");
+	puts_("[k5fs] exec /system/bin/init 失败，稍后重启\n");
 	for (volatile u32 i = 0; i < 200000000u; i++)
 		;
 	sys5(SYS_reboot, 0xfee1dead, 672274793, 0x1234567, 0, 0);
