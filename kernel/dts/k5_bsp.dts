@@ -69,20 +69,33 @@
 /*
  * 调试串口。K5 实测就落在 GPIO77/78，pinfunc 里这两个脚的模式 1 是
  * URXD1 / UTXD1（另有一组备用脚 GPIO11/12 也是同样功能）。
- * mt6580.dtsi 里 uart0/uart1 默认都是 status = "disabled"，不打开的话内核
- * 根本不会注册任何 ttyS，console= 就无处可依 —— 上一版内核刷进去必然全黑。
  *
- * 这里显式不配 pinctrl：LK 已经把这两根脚 mux 成 UART、并按 921600 配好
- * 分频，内核不要去动它最稳（动了反而可能把 LK 的配置冲掉）。
+ * 注意：本树里的 SoC 设备树 mt6580.dts（42KB 那份）**根本没有 uart 节点**
+ * （整个文件里搜不到 "uart"，只有 gic 一个 label），所以不能用 &uart0 去
+ * override，必须自己把节点补出来 —— 上一版 CI 就是死在
+ * "Label or path uart0 not found"。
+ *
+ * 这里故意只给 reg/irqs，不给 clocks：
+ *   - 这个 defconfig 用的是 MTK 老时钟管理 CONFIG_MTK_CLKMGR=y，没有
+ *     COMMON_CLK，也就没有 clk provider，devm_clk_get() 必然失败，
+ *     所以 8250_mtk 的 probe 还会报 "Can't get uart clock" 并退出；
+ *   - 但 earlycon 只认 reg + compatible（OF_EARLYCON_DECLARE mtk8250），
+ *     不碰时钟，所以 decompressor 之后就能出字，足够把启动日志抓下来。
+ *   - 不配 pinctrl：LK 已经把这两根脚 mux 成 UART 并按 921600 配好分频，
+ *     内核别去动它。clock-frequency 是给 earlycon 算分频用的。
  */
 / {
 	aliases {
 		serial0 = &uart0;
 	};
-};
 
-&uart0 {
-	status = "okay";
+	uart0: serial@11005000 {
+		compatible = "mediatek,mt6580-uart", "mediatek,mt6577-uart";
+		reg = <0 0x11005000 0 0x400>;
+		interrupts = <GIC_SPI 44 IRQ_TYPE_LEVEL_LOW>;
+		clock-frequency = <26000000>;
+		status = "okay";
+	};
 };
 
 &bus {

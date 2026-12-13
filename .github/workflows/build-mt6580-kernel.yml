@@ -213,6 +213,12 @@ jobs:
             echo "===== 产物清单 ====="
             ls -l out/arch/arm/boot/zImage out/arch/arm/boot/zImage-dtb 2>/dev/null
             ls -l out/arch/arm/boot/dts/k5_bsp.dtb 2>/dev/null
+            echo "===== dtb 里的串口 / 启动参数 ====="
+            fdtget out/arch/arm/boot/dts/k5_bsp.dtb /chosen bootargs 2>&1 || true
+            fdtget out/arch/arm/boot/dts/k5_bsp.dtb /chosen stdout-path 2>&1 || true
+            fdtget out/arch/arm/boot/dts/k5_bsp.dtb /aliases serial0 2>&1 || true
+            fdtget out/arch/arm/boot/dts/k5_bsp.dtb /serial@11005000 compatible 2>&1 || true
+            fdtget out/arch/arm/boot/dts/k5_bsp.dtb /serial@11005000 status 2>&1 || true
             echo "===== dtb 完整性校验 ====="
           } >> build.log
 
