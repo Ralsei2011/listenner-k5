@@ -135,6 +135,18 @@ jobs:
           fi
           echo "[ci] first-stage init: $(stat -c%s "$WORK/first_stage_init") 字节"
 
+          # 分区表重写工具（同样静态、同样裸系统调用）。只在 build:gpt 模式用到，
+          # 但一起编出来没成本，顺便保证它一直能编过。
+          ${CROSS}gcc -c -std=gnu99 -O2 -march=armv7-a -marm \
+            -ffreestanding -fno-pic -fno-builtin \
+            -fno-unwind-tables -fno-asynchronous-unwind-tables \
+            -o "$WORK/gpt_install.o" kernel/gsi/gpt_install.c \
+            || { echo "::error::gpt_install.c 编译失败"; exit 1; }
+          ${CROSS}ld -static -e _start -Ttext=0x00008000 --build-id=none \
+            -o "$WORK/gpt_install" "$WORK/gpt_install.o" \
+            || { echo "::error::gpt_install 链接失败"; exit 1; }
+          echo "[ci] gpt_install: $(stat -c%s "$WORK/gpt_install") 字节"
+
       - name: 7. 挂入 K5 面板驱动 / 设备树，并按真实 ramdisk 大小写 initrd 区间
         run: |
           python3 scripts/apply_overlay.py "$WORK/kernel" \
@@ -160,14 +172,30 @@ jobs:
           fi
           [ -n "$RAMDISK_URL" ] || { echo "::error::kernel/ramdisk_url.txt 是空的"; exit 1; }
           echo "[ci] ramdisk 来源: $RAMDISK_URL"
+          ASSETS="https://github.com/Ralsei2011/listenner-k5/releases/download/k5-assets"
           case "$RAMDISK_URL" in
             build:gsi)
-              # 本地生成 A10 ramdisk：静态 first_stage + fstab
-              python3 scripts/make_a10_ramdisk.py \
-                --first-stage "$WORK/first_stage_init" \
+              # A10 启动：静态 first_stage + fstab
+              python3 scripts/make_ramdisk.py \
+                --init "$WORK/first_stage_init" \
                 --fstab kernel/gsi/fstab.mt6580 \
                 --out "$WORK/ramdisk.img" || {
                   echo "::error::ramdisk 生成失败"; exit 1; }
+              ;;
+            build:gpt)
+              # 分区表重写：gpt_install + 新主/备 GPT + 原厂 boot（写回 p7 用）
+              mkdir -p "$WORK/gptin"
+              for f in gpt_primary.bin gpt_backup.bin stock_boot.img; do
+                wget -q -O "$WORK/gptin/$f" "$ASSETS/$f" \
+                  || { echo "::error::下载 $f 失败"; exit 1; }
+              done
+              python3 scripts/make_ramdisk.py \
+                --init "$WORK/gpt_install" \
+                --extra "gpt_primary.bin=$WORK/gptin/gpt_primary.bin" \
+                --extra "gpt_backup.bin=$WORK/gptin/gpt_backup.bin" \
+                --extra "stock_boot.img=$WORK/gptin/stock_boot.img" \
+                --out "$WORK/ramdisk.img" || {
+                  echo "::error::gpt ramdisk 生成失败"; exit 1; }
               ;;
             *)
               wget -q -O "$WORK/ramdisk.img" "$RAMDISK_URL" \
@@ -457,8 +485,8 @@ jobs:
             echo "[ci] 复用第 7 步生成/下载的 ramdisk"
           else
             case "$RAMDISK_URL" in
-              build:gsi)
-                echo "::error::第 7 步没有产出 ramdisk.img（build:gsi 模式）"; exit 1 ;;
+              build:gsi|build:gpt)
+                echo "::error::第 7 步没有产出 ramdisk.img（$RAMDISK_URL 模式）"; exit 1 ;;
               *)
                 wget -q -O ramdisk.img "$RAMDISK_URL" \
                   || { echo "ramdisk 下载失败: $RAMDISK_URL"; exit 1; } ;;
