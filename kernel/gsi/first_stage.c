@@ -147,6 +147,20 @@ static void mknod_(const char *p, u32 mode, u32 dev)
 	}
 }
 
+/* O_WRONLY|O_CREAT|O_TRUNC */
+#define OPEN_WCREATE 0x241
+
+static long write_file(const char *path, const char *content, u32 mode)
+{
+	long fd = sys5(SYS_open, (long)path, OPEN_WCREATE, (long)mode, 0, 0);
+	long n = slen(content);
+	if (fd < 0)
+		return fd;
+	sys5(SYS_write, fd, (long)content, n, 0, 0);
+	sys5(SYS_close, fd, 0, 0, 0, 0);
+	return 0;
+}
+
 void _start(void)
 {
 	long r;
@@ -194,6 +208,21 @@ void _start(void)
 		say("[k5fs] /system/bin/init found\n");
 	else
 		say("[k5fs] /system/bin/init NOT found\n");
+
+	/* ---- 2.5 假的 /vendor ----
+	 * 这台机器没有 vendor 分区，而 GSI 的 SELinux 策略是源码形式
+	 * （/system/etc/selinux/plat_sepolicy.cil + mapping/29.0.cil），
+	 * init 走编译路线前必须先读到 /vendor/etc/selinux/plat_sepolicy_vers.txt
+	 * 才知道按哪个版本编译。实测缺这个文件就直接
+	 *   init: Unable to load SELinux policy → InitFatalReboot
+	 * 所以这里用 tmpfs 造一个最小 /vendor，只放这一个文件。 */
+	mkdir_("/vendor");
+	r = do_mount("tmpfs", "/vendor", "tmpfs", 0);
+	hexline("[k5fs] /vendor tmpfs result=", (u32)(r < 0 ? -r : 0));
+	mkdir_("/vendor/etc");
+	mkdir_("/vendor/etc/selinux");
+	r = write_file("/vendor/etc/selinux/plat_sepolicy_vers.txt", "29.0\n", 0644);
+	hexline("[k5fs] plat_sepolicy_vers.txt write=", (u32)(r < 0 ? -r : 0));
 
 	/* ---- 3. 交给 A10 的 init ---- */
 	say("[k5fs] exec /system/bin/init selinux_setup\n");
