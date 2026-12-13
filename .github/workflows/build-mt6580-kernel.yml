@@ -410,7 +410,8 @@ jobs:
           cd "$WORK/kernel"
           RAMDISK_URL="${{ inputs.ramdisk_url }}"
           if [ -z "$RAMDISK_URL" ]; then
-            RAMDISK_URL=$(tr -d '\r\n' < ramdisk_url.txt)
+            # 注意：这一步已经 cd 到下游内核源码目录，仓库里的文件要用绝对路径
+            RAMDISK_URL=$(tr -d '\r\n' < "$GITHUB_WORKSPACE/kernel/ramdisk_url.txt")
           fi
           echo "[ci] 打包用 ramdisk: $RAMDISK_URL"
           wget -q -O ramdisk.img "$RAMDISK_URL" || { echo "ramdisk 下载失败: $RAMDISK_URL"; exit 1; }
