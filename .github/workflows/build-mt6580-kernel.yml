@@ -149,6 +149,24 @@ jobs:
               --set-val SERIAL_8250_RUNTIME_UARTS 4 \
               --set-str CMDLINE ""
           fi
+          # ===== 根文件系统：k80 defconfig 里一条 initrd 相关都没有 =====
+          # 2026-12-13 实测（v5 内核，串口干净日志跑到 2.8s）：
+          #   Warning: unable to open an initial console.
+          #   VFS: Cannot open root device "ram" or unknown-block(1,0): error -6
+          #   Kernel panic - not syncing: VFS: Unable to mount root fs
+          # error -6 是 ENXIO，也就是 /dev/ram 压根不存在 —— LK 明明把
+          # ramdisk 放在 0x84000000（842232 字节），但内核没编 INITRD/RAM 驱动，
+          # 于是既不解压 initrd，也不创建 /dev/ram0。
+          # 这里补齐 initrd → /dev/ram0 这条链，再加 VT/DUMMY_CONSOLE 给 init
+          # 一个可以 open 的 /dev/console（不开 FRAMEBUFFER_CONSOLE，避免
+          # fbcon 抢占 mtkfb 的画面）。
+          if [ -x scripts/config ]; then
+            scripts/config --file out/.config \
+              -e BLK_DEV_INITRD -e BLK_DEV_RAM -e RD_GZIP \
+              --set-val BLK_DEV_RAM_COUNT 16 --set-val BLK_DEV_RAM_SIZE 16384 \
+              -e DEVTMPFS -e DEVTMPFS_MOUNT \
+              -e VT -e VT_CONSOLE -e DUMMY_CONSOLE -d FRAMEBUFFER_CONSOLE
+          fi
           # K5 分区表里没有 dtbo 分区，overlay 模式生成的 dtb 无法被加载，
           # 且 DTBO_FEATURE=y 会让 k5_bsp.dts 走 /plugin/ 分支（只编出 overlay
           # 碎片，不含 SoC 描述），必须确保它是 n。
@@ -205,6 +223,15 @@ jobs:
               exit 1
             fi
           done
+          # initrd / devtmpfs 缺一条，内核就会在 mount root 处 panic
+          # （实测 error -6 = ENXIO，/dev/ram 不存在）。
+          for k in BLK_DEV_INITRD BLK_DEV_RAM RD_GZIP DEVTMPFS DEVTMPFS_MOUNT VT DUMMY_CONSOLE; do
+            if ! grep -q "^CONFIG_$k=y" out/.config; then
+              echo "::error::CONFIG_$k 未启用，initrd 挂载或初始 console 会失败"
+              exit 1
+            fi
+          done
+          grep -E '^CONFIG_BLK_DEV_RAM_SIZE|^CONFIG_BLK_DEV_RAM_COUNT' out/.config || true
           echo "[ci] 配置校验通过：DTBO=off, LCM 480x640, 面板=st7701s_wvga_boeips24, 串口=ttyS0/921600"
 
       - name: 9. 编译 zImage-dtb（内核 + K5 设备树）
