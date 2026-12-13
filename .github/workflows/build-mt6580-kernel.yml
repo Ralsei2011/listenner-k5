@@ -113,6 +113,10 @@ jobs:
         run: |
           python3 scripts/apply_overlay.py "$WORK/kernel" \
             --panel "${{ inputs.panel || 'st7701s_wvga_boeips24' }}"
+          # 给 init/main.c 插 K5DBG 标记：内核在 "unable to open an initial
+          # console" 之后静默卡死，只能靠插桩确认停在 async_synchronize_full
+          # / free_initmem / run_init_process 中的哪一句。
+          python3 scripts/patch_bringup_dbg.py "$WORK/kernel"
           # LK 每次启动都把 ramdisk 放在 0x84000000（它自己会打印
           # "ramdisk @ 0x84000000 (842232)"），但内核认的是设备树里
           # linux,initrd-start/end 的**精确**区间：4.9 的 gunzip 解完 gzip 流
