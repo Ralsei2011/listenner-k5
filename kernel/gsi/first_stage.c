@@ -60,41 +60,44 @@ static long slen(const char *s)
 	return n;
 }
 
-static long g_out = -1;   /* 输出 fd：优先 /dev/console，退而求其次 /dev/kmsg */
+static long g_out = -1;   /* 串口输出 fd（ttyS0 优先） */
+static long g_kmsg = -1;  /* 后备：/dev/kmsg，内容会以内核日志形式上串口 */
 
 static void out_open(void)
 {
 	long fd;
 
-	/* 1) 真控制台。devtmpfs 已经挂上的话内核会自己建好 /dev/console */
-	fd = sys5(SYS_open, (long)"/dev/console", 2 /*O_RDWR*/, 0, 0, 0);
-	if (fd < 0)
-		fd = sys5(SYS_open, (long)"/dev/ttyS0", 2, 0, 0, 0);
+	/* 为什么 ttyS0 排在 /dev/console 前面：
+	 * LK 的 cmdline 里带着 console=tty0 console=ttyMT0,921600n1，而内核
+	 * 的 /dev/console 只对应"首选 console"，实测被 tty0 抢走了 ——
+	 * 写 /dev/console 等于写进虚拟终端，没 fbcon 就一个字都看不见。
+	 * 内核自己的 printk 会往**所有** console 打，所以我们才能看到内核日志。
+	 * 结论：用户态要看到东西，必须直接打开 ttyS0。 */
+	fd = sys5(SYS_open, (long)"/dev/ttyS0", 2 /*O_RDWR*/, 0, 0, 0);
 	if (fd < 0)
 		fd = sys5(SYS_open, (long)"/dev/ttyMT0", 2, 0, 0, 0);
+	if (fd < 0)
+		fd = sys5(SYS_open, (long)"/dev/console", 2, 0, 0, 0);
 
 	if (fd >= 0) {
-		sys5(SYS_dup2, fd, 0, 0, 0, 0);
 		sys5(SYS_dup2, fd, 1, 0, 0, 0);
 		sys5(SYS_dup2, fd, 2, 0, 0, 0);
-		g_out = 1;
-		return;
+		g_out = fd;
 	}
 
-	/* 2) 兜底：写 /dev/kmsg。这条路上的内容会以 <N> 前缀进内核日志，
-	 *    因为 cmdline 有 ignore_loglevel，所以一定会打到串口上。
-	 *    这一步是为了避免"控制台没建好 → 一个字都看不到 → 全靠猜"。 */
-	fd = sys5(SYS_open, (long)"/dev/kmsg", 1 /*O_WRONLY*/, 0, 0, 0);
-	if (fd < 0)
-		fd = sys5(SYS_open, (long)"/dev/kmsg", 2, 0, 0, 0);
-	g_out = fd;
+	/* 不管上面成不成，再开一个 kmsg —— 双保险 */
+	g_kmsg = sys5(SYS_open, (long)"/dev/kmsg", 1 /*O_WRONLY*/, 0, 0, 0);
+	if (g_kmsg < 0)
+		g_kmsg = sys5(SYS_open, (long)"/dev/kmsg", 2, 0, 0, 0);
 }
 
 static void puts_(const char *s)
 {
-	if (g_out < 0)
-		return;
-	sys5(SYS_write, g_out, (long)s, slen(s), 0, 0);
+	long n = slen(s);
+	if (g_out >= 0)
+		sys5(SYS_write, g_out, (long)s, n, 0, 0);
+	if (g_kmsg >= 0)
+		sys5(SYS_write, g_kmsg, (long)s, n, 0, 0);
 }
 
 static void puthex(u32 v)
