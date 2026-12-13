@@ -352,7 +352,20 @@
 	 * 本机 touch 只有 INT(GPIO5)/RST(GPIO2) 两根控制线，复用 rst 状态 */
 	pinctrl-6 = <&ctp_pins_rst_output0>;
 	pinctrl-7 = <&ctp_pins_rst_output1>;
-	status = "okay";
+	/*
+	 * 暂时关掉。2026-12-13 实测：initramfs 终于解开之后，内核卡在
+	 * kernel_init_freeable() 末尾的 async_synchronize_full()，日志最后一行是
+	 *   mtk-tpd:[tpd_probe:546] enter tpd_probe, 546
+	 * 之前那轮 probe 已经打过
+	 *   tpd_get_gpio_info:197 Cannot find pinctrl default -19!
+	 *   tpd_probe:657 no touch driver is loaded!!
+	 * 也就是 probe 失败后又重新挂了一个 work 一直重试，
+	 * async_synchronize_full() 永远等不到它完成 → 内核在跑 /init 前就卡死，
+	 * 30 秒后被看门狗复位。
+	 * 先把触摸摘掉，确认 init 能起来、系统能进；等画面和 shell 通了再回来
+	 * 修 pinctrl 的 -19（大概率是 ctp_pins_default 这个空 state 被 pinctrl 丢了）。
+	 */
+	status = "disabled";
 };
 &pio {
 	ctp_pins_default: toucheint5default {
