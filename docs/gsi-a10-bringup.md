@@ -2,8 +2,19 @@
 
 > 目标：512MB RAM / 8GB eMMC 的学习机，从原厂 Android 5.1 + 3.10 内核，
 > 换成 **4.9 内核 + Android 10 arm-aonly GSI**。
-> 内核侧已完全跑通；用户态引导链（第一阶段的 init）已打通到 SELinux 编译，
-> 剩下的是"没有 vendor 分区"带来的一连串问题。
+>
+> **2026-12-13 收尾状态（详见 3.5~3.8）：**
+> - 内核侧 ✅ 完全跑通（串口全程可读）。
+> - 分区表 ✅ 已改并在设备上验证：system 2.1G / 新增 vendor 512M /
+>   cache p20 / userdata p21（前 17 项没动，备份 GPT 同步重写）。
+> - GSI ✅ 已真正刷进 system（之前是空的，`/system/bin/init NOT found`）。
+> - first-stage init ✅ 挂 /system + /vendor、SELinux 现场编译加载成功
+>   （18598 规则 / 1274 类型）、`init second stage started!` 正常。
+> - SIGSEGV ✅ 根因找到并修复（缺 `INIT_STARTED_AT`/`INIT_SELINUX_TOOK`
+>   两个环境变量，导致 `property_set(getenv(...))` 对 NULL 做 strlen）。
+> - **当前卡点 ❌：init 走完 `restorecon` + property 加载后静默 `reboot()`，**
+>   **没有 backtrace、没有 fatal 日志。换 GSI、补 `/dev/socket`、塞 `/init.rc`**
+>   **都无效，根因未定 —— 下周继续（见 3.8）。**
 
 ---
 
@@ -33,7 +44,25 @@
 | p8 | recovery | 16M | p19 | cache | 256M |
 | p9 | para | 0.5M | **p20** | **userdata** | **5.2G** |
 | p10 | logo | 8M | p21 | flashinfo | 16M |
-| p11 | expdb | 10M | | **没有 vendor 分区** | |
+| p11 | expdb | 10M | | （原表没有 vendor） | |
+
+**2026-12-13 已在设备上重写 GPT**（主表 + 备表，前 17 项一个字节没动）：
+
+| 分区 | 起始 | 大小 | 变化 |
+|---|---|---|---|
+| p18 system | `0x54000` | `0x434000` = 2.10G | 1.5G → 2.1G |
+| **p19 vendor** | `0x488000` | `0x100000` = 512M | **新增** |
+| p20 cache | `0x588000` | `0x80000` = 256M | 编号后移一位 |
+| p21 userdata | `0x608000` | `0x82FC00` = 4.09G | 编号后移一位 + 重新格式化 |
+| p22 flashinfo | `0xE37C00` | `0x8000` = 16M | 编号后移一位 |
+
+> **编号陷阱**：LK 打印的 `[17] system` 是 0-based，Linux 里是 `mmcblk0p18`。
+> 新增 vendor 后 cache p19→p20、userdata p20→p21。旧 fstab 若继续用 p20 挂
+> `/data`，会挂到 256M 的 cache 上并格式化 —— 已改 `kernel/gsi/fstab.mt6580`。
+
+改表用一次性安装器 `kernel/gsi/gpt_install.c`：原 GPT 读进内存快照 → 写新表 →
+fsync → 回读校验签名 + 两个 CRC32 → 失败回滚；成功后把 `stock_boot.img` 写回
+p7 避免卡在安装器循环。设备上 LK 重启后打印已确认新表。
 
 ---
 
@@ -121,6 +150,101 @@ init: Unable to load SELinux policy
 > （闪光灯驱动，本机没有这颗芯片）里空指针 Oops，所以"重启"其实是看门狗兜底。
 > 不影响主流程，但每轮会慢几十秒。
 
+### 3.5 坑三：`SecondStageMain` SIGSEGV —— 缺两个环境变量（✅ 已修）
+
+SELinux 加载成功后 `init second stage started!`，然后固定崩在 `SecondStageMain`：
+
+```
+#00 pc 0004be07  /system/bin/init (android::init::InitFatalReboot()+54)
+#03 pc 00059ca8  /system/lib/bootstrap/libc.so (__restore)
+#04 pc 0005b2f8  /system/lib/bootstrap/libc.so (strlen_a15+68)
+#05 pc 00034da1  /system/bin/init (android::init::SecondStageMain+1688)
+```
+
+#04 是 `strlen`、#05 是 `SecondStageMain` —— 对 NULL 做了 strlen。
+下载 AOSP 10 `init.cpp:655` 核对：
+
+```cpp
+property_set("ro.boottime.init",        getenv("INIT_STARTED_AT"));
+property_set("ro.boottime.init.selinux", getenv("INIT_SELINUX_TOOK"));
+```
+
+bionic 的 `property_set` 内部对 value 做 strlen，传 NULL 直接段错误。
+这两个变量本该由**设备自己的** first-stage init 设好，GSI 里没有，我们原先
+的 envp 也只给了 PATH/ANDROID_ROOT/ANDROID_DATA。
+→ first_stage.c 的 envp 补 `INIT_STARTED_AT=0` / `INIT_SELINUX_TOOK=0`。
+**实测修复成功**：日志越过 `Using Android DT directory`、`restorecon`，
+`init second stage started!` 正常打印。
+
+### 3.6 坑四：`/dev/socket` 没建（补了，但非根因）
+
+补完 SIGSEGV 后，init 仍在 property 阶段后静默重启。怀疑
+`StartPropertyService()` 要在 `/dev/socket` 建 `property_service` socket，
+而 first_stage 只建了 `/dev/block`、`/dev/pts`。
+→ 补 `mkdir("/dev/socket")`（及 `/dev/shm` `/data` `/mnt` `/odm` `/product`）。
+**实测日志里出现了 `avc: denied { relabelfrom } for name="socket"`，
+说明 socket 确实被用了，但重启点没变 —— 不是根因。**
+
+### 3.7 坑五：phh GSI 没有主 `/init.rc`（补了，仍未解决）
+
+两个 GSI（Havoc A10 / LineageOS 17.1 MT6580 专用）里都**没有** `/init.rc`
+和 `/system/etc/init/hw/init.rc`。AOSP 10 `LoadBootScripts`（init.cpp:127）：
+
+```cpp
+std::string bootscript = GetProperty("ro.boot.init_rc", "");
+if (bootscript.empty()) {
+    parser.ParseConfig("/init.rc");          // 默认读这里
+    parser.ParseConfig("/system/etc/init");  // 等目录
+    ...
+}
+```
+
+phh GSI 的设计是靠 vendor 提供主 init.rc、用 `ro.boot.init_rc` 指过去；
+K5 的 vendor 是 tmpfs 现造的没这文件 → 两边都缺。
+→ 写了最小主 `kernel/gsi/init.k5.rc`（trigger 链 + class_start + ueventd），
+CI 用 `--extra "init.rc=..."` 塞进 ramdisk。
+**实测仍未解决**：加进去后日志里没有任何 `ParseConfig`/`class_start` 输出，
+重启点依旧 —— 要么 init.rc 没被读到，要么 reboot 发生在 LoadBootScripts 之前。
+另外这两个 GSI 是 phh 系，`init.legacy-gsi.rc` 会 import
+`/system/etc/init/gsi/init.vndk-27.rc`，device tree 也需要 `firmware/android`
+节点配合，下周从这条线继续查。
+
+### 3.8 当前卡点与下周计划（未完成）
+
+**现象**：init 每次固定走到这里就静默 `reboot()`：
+
+```
+init: init second stage started!
+init: Could not read properties from '/vendor/etc/selinux/vendor_property_contexts'
+init: Using Android DT directory /proc/device-tree/firmware/android/
+init: Running restorecon...
+init: Overriding previous 'ro.' property ...
+init: Couldn't load property file '/vendor/default.prop': No such file or directory
+init: Couldn't load property file '/vendor/build.prop': No such file or directory
+init: Couldn't load property file '/odm/etc/build.prop': No such file or directory
+→ Unable to handle kernel NULL pointer dereference at 00000078
+  （lm3642_init Oops，在 device_shutdown 里，是 reboot 的副作用）
+→ 看门狗复位 → LK 自愈回 FASTBOOT
+```
+
+**已排除**：换 GSI（两版都试过）、补 `/dev/socket`、塞 `/init.rc`、补 vendor 分区。
+**没有** backtrace、没有 fatal 日志 —— 不是信号崩溃，是 init 主动 `reboot()`。
+
+**下周方向**（按优先级）：
+1. 在内核 `SyS_reboot` 里插 `dump_stack()` + 打印 pid/时间戳，重编内核，
+   精确定位 init 是从哪一行调的 reboot（用户态栈可以用 `dump_stack` 的
+   LR 链或直接 `show_stack` 看）。
+2. 核对设备树 `/proc/device-tree/firmware/android/` 下的 `compatible` /
+   `flashlocked` 等节点 —— init 的 `process_kernel_dt()` 会读它们，
+   A10 的 `IsGsiRunning()` / vbmeta 判断可能因此触发 reboot。
+3. 给 tmpfs vendor 补 `build.prop` / `default.prop` / property_contexts，
+   消除 property 阶段的 "Couldn't load" 后再看是否还重启。
+4. 考虑换 phh 官方配套的 ramdisk 方案，或直接用 phh 的
+   `init.legacy-gsi.rc` 路径（`ro.boot.init_rc` 指向它）。
+
+**设备现状**：停在 FASTBOOT MODE，序列号 `HFKCLB0146994`，可直接 fastboot 操作。
+boot 已刷最新版（含全部 3.5~3.7 修复），system 里是 LineageOS 17.1 MT6580 GSI。
+
 ---
 
 ## 4. 刷机踩的坑
@@ -138,27 +262,29 @@ init: Unable to load SELinux policy
 
 ---
 
-## 5. 待办：分区表与 SD 卡
+## 5. 分区表（✅ 已完成）与 SD 卡（待办）
 
-### 5.1 改分区表（一劳永逸）
+### 5.1 改分区表（已完成，设备实测验证）
 
-现状限制：`system` 只有 **1.5G**，A10 GSI（1.28G）刚好塞得下，A11 以上基本没戏；
-`userdata` 5.2G 又明显富余。
+原计划只是把 system 从 1.5G 扩到 3.0G；实际落地时一并把 vendor 加了进去，
+最终布局见第 1 节表格：**system 2.1G / vendor 512M（新增）/ cache p20 /
+userdata p21（4.09G，已重新格式化）**。前 17 项一个字节没动，主表 + 备份表
+同步重写，LK 重启后打印已确认生效。
 
-可行方案（GPT 里 system 与 userdata 相邻，直接改边界即可）：
-
-```
-system    1.5G  →  3.0G   （起始 sector 0x54000 不变，nr_sects 加大）
-userdata  5.2G  →  3.7G   （起始 sector 后移）
-```
-
-要点：
+要点回顾（当时定下的原则，后续若再动表仍适用）：
 - **前 17 个分区（含 preloader/lk/boot）绝对不动**，MTK 的 preloader 靠 GPT 定位自己，动了就真砖。
 - preloader 和 LK 都自己解析 GPT（日志里 `[GPT_PL]` / `[GPT_LK]`），
   只要主 GPT 和备份 GPT（磁盘末尾）一致，就能识别。
-- 最安全的做法：**等 GSI 能把 adb root 跑起来之后，在机器上用 `sgdisk`
-  改（GSI 自带 `/system/bin/sgdisk`）**，不要从 Windows 端盲写。
+- 这次没法等 adb root —— 原厂 5.1 的 adb 只有 shell、`/dev/block/mmcblk0`
+  连读都不给，本机又没有 MtkClient（DA Stage2 卡住），
+  所以改用 `kernel/gsi/gpt_install.c` 让 4.9 内核的 PID 1 在设备上直接改表。
 - 改完必须重新格式化 userdata（`make_f2fs` / `mke2fs`），数据反正要清。
+- **LK 的 fastboot 分区名表仍是旧的 21 项、没有 vendor**，`fastboot flash vendor`
+  会报 `partition table doesn't exist`；vendor 目前靠 first-stage 的 tmpfs 兜底。
+  后续若要真刷 vendor，得先解决 LK 侧的名字表（或换支持新表的 LK）。
+
+> 教训：改完 GPT 之后，**fstab 里的分区号必须跟着后移**（见第 1 节编号陷阱），
+> 否则 `/data` 会挂到 256M 的 cache 上。这次已同步修好。
 
 ### 5.2 SD 卡启动：软件层面是断的
 
