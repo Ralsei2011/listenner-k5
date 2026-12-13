@@ -71,7 +71,27 @@
 	 * 而且 init_port 还会把 FCR 清零、MCR 改成 0x3。
 	 * LK 早就在 921600 上了（LOG_COM BAUD: 921600），内核一个字都别动。
 	 */
-	bootargs = "console=ttyS0,921600n8 earlycon=uart8250,mmio32,0x11005000 keep_bootcon ignore_loglevel disable_uart=2 loglevel=8 root=/dev/ram bootopt=64S3,32S1,32S1";
+	bootargs = "console=ttyS0,921600n8 earlycon=uart8250,mmio32,0x11005000 keep_bootcon ignore_loglevel disable_uart=2 loglevel=8 root=/dev/ram rdinit=/init androidboot.hardware=mt6580 androidboot.selinux=permissive bootopt=64S3,32S1,32S1";
+
+	/*
+	 * initrd 位置。LK 每次启动都会打印
+	 *   [3160] booting linux @ 0x80008000, ramdisk @ 0x84000000 (842232)
+	 * 位置是固定的 0x84000000，但 4.9 这里没有拿到 ATAG_INITRD2：
+	 * 内核打印出来的 "Kernel command line" 里连 LK 的 vmalloc=496M /
+	 * lcm= / androidboot.* 全都没有，说明 ATAG 根本没进来（所以 initrd
+	 * 也没被转成 /chosen/linux,initrd-*）。实测后果是 /dev/ram0 建出来了
+	 * （分区表里有 0100 16384 ram0）但一直是空的，populate_rootfs 不跑，
+	 * 于是 "VFS: Cannot open root device ram" + panic。
+	 *
+	 * 这里直接写死，让内核绕过 ATAG 自己接手这段内存：
+	 *   start = 0x84000000（LK 的 ramdisk 加载地址）
+	 *   end   = 0x84100000（= start + 1MiB，原厂 ramdisk 只有 842232 字节，
+	 *                       留足余量；CI 里有硬校验，ramdisk 超过 1MiB 直接失败）
+	 * 注意 Android 的 boot.img ramdisk 是 gzip 压缩的 cpio（initramfs），
+	 * 内核会把它解到 rootfs 并直接跑 /init，不会再去找块设备根。
+	 */
+	linux,initrd-start = <0x84000000>;
+	linux,initrd-end = <0x84100000>;
 
 	/*
 	 * DT 的 stdout-path 留着做双保险，但同样不能带 ":921600n8" ——

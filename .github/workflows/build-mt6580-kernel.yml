@@ -267,6 +267,11 @@ jobs:
             fdtget out/arch/arm/boot/dts/k5_bsp.dtb '/bus/AP_UART0@0x11005000' status 2>&1 || echo "NOT FOUND"
             echo -n "AP_UART1 status = "
             fdtget out/arch/arm/boot/dts/k5_bsp.dtb '/bus/AP_UART1@0x11006000' status 2>&1 || echo "NOT FOUND"
+            # initrd 必须写进 chosen，否则 rm0 是空的，必然 mount root panic
+            echo -n "linux,initrd-start = "
+            fdtget -t x out/arch/arm/boot/dts/k5_bsp.dtb /chosen linux,initrd-start 2>&1 || echo "NOT FOUND"
+            echo -n "linux,initrd-end   = "
+            fdtget -t x out/arch/arm/boot/dts/k5_bsp.dtb /chosen linux,initrd-end 2>&1 || echo "NOT FOUND"
             echo "===== dtb 完整性校验 ====="
           } >> build.log
 
@@ -294,7 +299,7 @@ jobs:
                   # bootargs / stdout-path 必须真的编进 dtb，否则刷上去还是瞎的
                   for needle in (b"bootopt=64S3", b"console=ttyS0,921600n8",
                                  b"earlycon=uart8250,mmio32,0x11005000", b"keep_bootcon",
-                                 b"atag,videolfb-fb_base"):
+                                 b"atag,videolfb-fb_base", b"linux,initrd-start"):
                       if needle in b:
                           print("  bootargs 含 " + needle.decode())
                       else:
@@ -359,7 +364,15 @@ jobs:
             echo "未指定 ramdisk_url，使用仓库备份的原厂 ramdisk（Android 5.1）"
           fi
           wget -q -O ramdisk.img "$RAMDISK_URL" || { echo "ramdisk 下载失败: $RAMDISK_URL"; exit 1; }
-          echo "ramdisk: $(stat -c%s ramdisk.img) bytes, magic=$(head -c2 ramdisk.img | xxd -p)"
+          RSIZE=$(stat -c%s ramdisk.img)
+          echo "ramdisk: $RSIZE bytes, magic=$(head -c2 ramdisk.img | xxd -p)"
+          # 设备树里把 initrd 声明成 [0x84000000, 0x84100000) 共 1MiB。
+          # 一旦换更大的 ramdisk（比如以后换成 GSI 的），这里必须同步放大 end，
+          # 否则内核会只解出一半内容 —— 直接拦住，别让半截 ramdisk 刷进去。
+          if [ "$RSIZE" -gt 1048576 ]; then
+            echo "::error::ramdisk ${RSIZE} 字节 > 1MiB，请同步修改 k5_bsp.dts 里的 linux,initrd-end"
+            exit 1
+          fi
           KERNEL=$(ls out/arch/arm/boot/zImage-dtb 2>/dev/null || echo out/arch/arm/boot/zImage)
           echo "kernel: $KERNEL ($(stat -c%s "$KERNEL") bytes)"
           python3 "$GITHUB_WORKSPACE/scripts/mkbootimg_legacy.py" \
