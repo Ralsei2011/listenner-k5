@@ -265,7 +265,7 @@ jobs:
                   else:
                       print("  OK 体积符合完整设备树特征（含 SoC 描述）")
                   # bootargs / stdout-path 必须真的编进 dtb，否则刷上去还是瞎的
-                  for needle in (b"bootopt=64S3",
+                  for needle in (b"bootopt=64S3", b"console=ttyS0,921600n8",
                                  b"earlycon=uart8250,mmio32,0x11005000", b"keep_bootcon",
                                  b"atag,videolfb-fb_base"):
                       if needle in b:
@@ -281,14 +281,14 @@ jobs:
                       if bad in b:
                           print("  !! 致命：dtb 里出现 " + bad.decode() + " —— 分频会被算成 0")
                           ok = False
-                  # 任何真实 console 绑定都会在 ttyMT0/ttyS0 上重写波特率，把内核
-                  # 写死在 uart_console_write 里等发送完成（实测 1.33s 卡死，30s 后
-                  # 看门狗复位）。诊断期只要 earlycon，console= 一个都不许有。
-                  for bad in (b"console=ttyS0", b"console=ttyMT"):
+                  # console=ttyS0 是允许的（v3 实测它没坏过事），但 console=ttyMT0
+                  # 绝对不行：ttyMT 一绑上 console 就卡在等发送完成（实测 1.32s
+                  # 卡死 + 30s 看门狗复位）。AP_UART0 已按路径 disabled，这里再兜一层。
+                  for bad in (b"console=ttyMT",):
                       if bad in b:
                           print("  !! 致命：dtb bootargs 里出现 " + bad.decode() + " —— 会卡死")
                           ok = False
-                  print("  OK 未绑定任何真实 console，只有 earlycon")
+                  print("  OK 没有 console=ttyMT 绑定")
                   # fb 基址必须是 LK 实际给出的 0x9FB00000（串口日志实测），
                   # 写错会让内核在可用内存里画图，直接踩坏内核自己。
                   # DTB 里的 cell 是大端：0x9FB00000 -> 9f b0 00 00

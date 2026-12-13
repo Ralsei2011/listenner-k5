@@ -71,7 +71,7 @@
 	 * 而且 init_port 还会把 FCR 清零、MCR 改成 0x3。
 	 * LK 早就在 921600 上了（LOG_COM BAUD: 921600），内核一个字都别动。
 	 */
-	bootargs = "earlycon=uart8250,mmio32,0x11005000 keep_bootcon ignore_loglevel loglevel=8 root=/dev/ram bootopt=64S3,32S1,32S1";
+	bootargs = "console=ttyS0,921600n8 earlycon=uart8250,mmio32,0x11005000 keep_bootcon ignore_loglevel disable_uart=2 loglevel=8 root=/dev/ram bootopt=64S3,32S1,32S1";
 
 	/*
 	 * DT 的 stdout-path 留着做双保险，但同样不能带 ":921600n8" ——
@@ -117,16 +117,18 @@
 	};
 
 	/*
-	 * 这里是自建的同地址节点（别名 serial0 指向它），保持 disabled。
-	 * 真正要关的是 SoC 设备树里那个自带的 AP_UART0@0x11005000 —— 见文件
-	 * 末尾的按路径覆盖。
+	 * 这里是自建的同地址节点（别名 serial0 指向它）。
+	 * 上一版为了躲 8250 重算分频把它关了，结果连 earlycon 都在 4.8ms
+	 * 之后被写乱（v3 开了这个节点时 earlycon 一路干净到 1.32s）。
+	 * 回到 v3 的配置：保持 okay，让 8250 自己去试；真正的坏事是 SoC
+	 * 自带的 AP_UART0（ttyMT），它由文件末尾的按路径覆盖关掉。
 	 */
 	uart0: serial@11005000 {
 		compatible = "mediatek,mt6580-uart", "mediatek,mt6577-uart";
 		reg = <0 0x11005000 0 0x400>;
 		interrupts = <GIC_SPI 44 IRQ_TYPE_LEVEL_LOW>;
 		clock-frequency = <26000000>;
-		status = "disabled";
+		status = "okay";
 	};
 };
 
