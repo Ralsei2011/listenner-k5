@@ -71,7 +71,7 @@
 	 * 而且 init_port 还会把 FCR 清零、MCR 改成 0x3。
 	 * LK 早就在 921600 上了（LOG_COM BAUD: 921600），内核一个字都别动。
 	 */
-	bootargs = "console=ttyS0,921600n8 earlycon=uart8250,mmio32,0x11005000 keep_bootcon ignore_loglevel disable_uart=2 loglevel=8 root=/dev/ram rdinit=/init androidboot.hardware=mt6580 androidboot.selinux=permissive bootopt=64S3,32S1,32S1";
+	bootargs = "console=ttyS0,921600n8 earlycon=uart8250,mmio32,0x11005000 keep_bootcon ignore_loglevel disable_uart=2 loglevel=8 root=/dev/ram rdinit=/init androidboot.hardware=mt6580 androidboot.selinux=permissive androidboot.console=ttyS0 bootopt=64S3,32S1,32S1";
 
 	/*
 	 * initrd 位置。LK 每次启动都会打印

@@ -226,11 +226,11 @@ void _start(void)
 
 	/* init 编译策略时会把 /system/bin/secilc 跑起来，命令行里带
 	 *   /vendor/etc/selinux/nonplat_sepolicy.cil
-	 * 本机没有 vendor 分区，也就没有这份"非平台策略"。先给个空文件：
-	 * secilc 能不能只靠 plat 编出来，一看日志就知道 —— 如果它抱怨
-	 * 某个类型未定义，那就说明 plat 策略确实引用了 vendor 侧的定义，
-	 * 到时候再按缺失清单补。 */
-	r = write_file("/vendor/etc/selinux/nonplat_sepolicy.cil", "", 0644);
+	 * 本机没有 vendor 分区，也就没有这份"非平台策略"。
+	 * 实测空文件不行：secilc 报 Failure reading file（0 字节读不了），
+	 * 所以放一行注释 —— 非空、且不定义任何规则，等于"vendor 侧没有策略"。 */
+	r = write_file("/vendor/etc/selinux/nonplat_sepolicy.cil",
+		       "; k5: no vendor policy on this device\n", 0644);
 	hexline("[k5fs] nonplat_sepolicy.cil write=", (u32)(r < 0 ? -r : 0));
 
 	/* ---- 3. 交给 A10 的 init ---- */
