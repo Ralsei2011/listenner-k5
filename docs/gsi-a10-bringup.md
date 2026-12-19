@@ -3,7 +3,23 @@
 > 目标：512MB RAM / 8GB eMMC 的学习机，从原厂 Android 5.1 + 3.10 内核，
 > 换成 **4.9 内核 + Android 10 arm-aonly GSI**。
 >
-> **2026-12-13 收尾状态（详见 3.5~3.8）：**
+> **2026-12-19 进度（详见 3.9~3.12，比 12-13 有三大步）：**
+> - 3.9 ✅ `Duplicate prefix match detected for 'sys.powerctl'` 已修：
+>   `vendor_property_contexts` 不能再写 plat 已有的 `sys.powerctl` / `vendor.` 前缀，
+>   改成纯注释占位（提交 `73c73326`）。
+> - 3.10 ✅ `/system` 挂载 ENXIO 竞态已修：first_stage 早于 mmc probe，
+>   加 `wait_blk()` 每 20ms 试 open 最多 8s（提交 `877d560`，实测 `wait ok ms=0`）。
+>   验证结果：`/system` 挂上 → `SELinux Loaded policy` → `init second stage started!`。
+> - 3.11 ❌ 新卡点：second stage 在 `Failed to umount /debug_ramdisk` 后约 40ms 静默
+>   reboot（PID1 自己 `SyS_reboot` 带 target 串）。预置 `ro.product.*`+fingerprint
+>   （`f0e2b07`）与 `init.k5.rc` K5RC marker（`1fe8571`）两次实机都没改变结果。
+> - 3.12 逆向确认：所有 RebootSystem 入口的 INFO 日志在这段里会被跳过（195541 的
+>   fatal 也没打 "Reboot ending"），所以「无 Reboot 日志」不能排除任何入口；
+>   已给内核 `reboot.c` 插 `K5DBG3` 直接打印 `cmd` 与 `RESTART2 target`（`d025a8b`）。
+> - CI 已开缓存（工具链固定 key + ccache，命中时整轮 3 分钟）；vendor 缩容 512M→256M 的
+>   新 GPT 已生成并上传 `k5-assets`，**尚未装到设备**（见第 1、5 节）。
+>
+> **2026-12-13 收尾状态（历史，详见 3.5~3.8）：**
 > - 内核侧 ✅ 完全跑通（串口全程可读）。
 > - 分区表 ✅ 已改并在设备上验证：system 2.1G / 新增 vendor 512M /
 >   cache p20 / userdata p21（前 17 项没动，备份 GPT 同步重写）。
@@ -65,6 +81,24 @@
 改表用一次性安装器 `kernel/gsi/gpt_install.c`：原 GPT 读进内存快照 → 写新表 →
 fsync → 回读校验签名 + 两个 CRC32 → 失败回滚；成功后把 `stock_boot.img` 写回
 p7 避免卡在安装器循环。设备上 LK 重启后打印已确认新表。
+
+**2026-12-19 修订（省 eMMC 寿命，已生成/已上传，设备尚未装）：** vendor 用不到 512M，
+缩到 256M，让出的 256M 还给 userdata；**system 起始与大小一个字节不动**。
+
+| 分区 | 起始 | 大小 | 变化 |
+|---|---|---|---|
+| p18 system | `0x54000` | `0x434000` = 2.10G | **不变**（0x54000/0x434000 原样） |
+| p19 vendor | `0x488000` | `0x080000` = 256M | 512M → 256M |
+| p20 cache | `0x508000` | `0x080000` = 256M | 随之前移 256M（原 0x588000） |
+| p21 userdata | `0x588000` | `0x8AFC00` = 4.34G | 变长 256M（原 4.09G / 0x82FC00） |
+| p22 flashinfo | `0xE37C00` | `0x8000` = 16M | 不动（仍 0xE37C00） |
+
+- `scripts/make_gpt.py` 已改并生成新表（CRC32 `0x340356EE`），产物
+  `_dev/gpt_new/gpt_primary.bin`(17408B) / `gpt_backup.bin`(16896B)，
+  已通过 API 覆盖 `k5-assets` release 里的同名文件。
+- **设备当前仍是旧表（vendor 512M）**；等 init 起来后按 `build:gpt` 一次性安装器流程重装，
+  装完必须先重新格式化 p21 userdata（已 `formattable`）。
+- 相关提交：本地 `e5f7946` → 远端 API 推送 `f0e2b07b`（`scripts/make_gpt.py` 改动包含在内）。
 
 ---
 
@@ -315,6 +349,211 @@ GSI 镜像里搜到：
 boot 已刷最新版（含 3.5~3.7 修复，但**不含今天新补的 vendor 内容，未编译**），
 system 里是 LineageOS 17.1 MT6580 GSI。
 
+### 3.9 坑六：`Duplicate prefix match detected for 'sys.powerctl'`（✅ 已修，`73c73326`）
+
+3.8 补完 vendor 后第一次编译刷入（`_dev/uart_921600_195541.log`）立刻暴露新错误：
+
+```
+6.054  init: init second stage started!
+6.058  init: Unable to serialize property contexts: Duplicate prefix match detected for 'sys.powerctl'
+6.060  init: Failed to initialize property area
+6.095  init: #00 pc ... InitFatalReboot()+54
+6.096  init: #01 pc ... InitAborter
+6.099  init: #03 pc ... property_init()+142
+6.100  init: #04 pc ... SecondStageMain()+280
+6.104  [msdc]msdc power off          ← 同步走 shutdown
+```
+
+- **根因**：3.8 在 `vendor_property_contexts` 里写了 `sys.powerctl → powerctl_prop`
+  和 `vendor. → vendor_prop`；而 `plat_property_contexts` 里**已经有**
+  `sys.powerctl`（第 28 行）、`vendor.`（第 175 行）、`ro.vendor.`、`ro.product.`、`ro.vndk.`
+  以及 `* → default_prop` 兜底。AOSP 10 `BuildTrie()` 遇到重复前缀直接失败，
+  `property_init()` 接着 `LOG(FATAL) "Failed to initialize property area"` → InitFatalReboot。
+- **修法**：`vendor_property_contexts` 改成**纯注释占位**（只为消除 "Could not read properties"
+  警告，内容一行规则都不写）；`nonplat_property_contexts` 同样保持纯注释。
+- **教训**：vendor 侧 `*_property_contexts` **只允许写 plat 没有的前缀**；
+  不确定就查 `plat_property_contexts` 或干脆空着（有 `*` 兜底不会缺上下文）。
+- **验证**（`_dev/uart_921600_261219_211204.log`）：该行报错消失，
+  `Using Android DT directory` → `SELinux: Loaded file_contexts` → `Running restorecon...` →
+  正常进入属性加载，不再在 property_init 处 fatal。
+
+### 3.10 坑七：`/system` 挂载 ENXIO 竞态 —— first_stage 跑在 mmc probe 之前（✅ 已修，`877d560`）
+
+3.9 修完后连续三轮都是（`_dev/uart_921600_261219_202113.log`）：
+
+```
+[k5fs] first-stage init up
+[k5fs] MOUNT /system FAILED err=0x00000006        ← errno 6 = ENXIO（设备节点还不存在）
+...
+5ms 之后内核才：mmc0: new HS200 MMC card / mmcblk0: p1 .. p22
+```
+
+- **根因**：`/init` 作为 ramdisk init 执行得很早，eMMC 还没枚举完，
+  `/dev/block/mmcblk0p18` 根本不存在 → `open()` 失败返回 `-ENXIO`。
+  上一次能挂上属于"刚好赶上"的时序运气。
+- **修法**：`first_stage.c` 加 `SYS_nanosleep(162)` 封装 `msleep_()` 和
+  `wait_blk(path, max_ms)`：每 20ms 试 open 一次，最多等 8000ms；
+  挂 `/system` 前先 `wait_blk("/dev/block/mmcblk0p18", 8000)`，日志打印等待毫秒数。
+- **验证**（`877d560`，`_dev/uart_921600_261219_211204.log`）：
+  `[k5fs] wait mmcblk0p18 ok ms=0x00000000` → `EXT4-fs (mmcblk0p18): mounted filesystem` →
+  `/system mounted (ext4 ro)` → `exec /system/bin/init selinux_setup` →
+  `SELinux: Loaded policy` → `init second stage started!`。
+- 备注：此时 `/vendor`（p19）挂载仍失败 `err=0x13 (ENODEV)` 走 tmpfs 桩兜底；
+  tmpfs 桩内容见 first_stage.c，后续若要真 vendor 需解决 p19 镜像/挂载。
+
+### 3.11 当前卡点：second stage 在 `Setting product property ro.product.brand` 后 40ms 静默 reboot（❓ 处理中）
+
+去掉 Duplicate 前缀并等过 mmc 之后，启动已经走到第二段 init 的**属性加载末尾**
+（`_dev/uart_921600_261219_211204.log`，两次启动完全一致）：
+
+```
+6.051  init second stage started!
+6.091  init: Using Android DT directory /proc/device-tree/firmware/android/
+6.099  selinux: SELinux: Loaded file_contexts
+6.101  init: Running restorecon...
+6.113  Couldn't load property file '/odm/etc/build.prop' ...
+6.117  Couldn't load property file '/product/build.prop' ...
+6.119  Couldn't load property file '/product_services/build.prop' ...
+6.120  Couldn't load property file '/factory/factory.prop' ...
+6.131  init: Setting product property ro.product.brand to 'Android' (from ro.product.vendor.brand)
+6.171  [msdc]msdc power off          ← 40ms 后直接 reboot，中间没有任何日志
+7.34   kernel_restart ← SyS_reboot ← ret_fast_syscall   （InitFatalReboot 没有 backtrace 行）
+```
+
+**和 3.9 的 fatal 对比**：3.9 的 LOG(FATAL) 路径在 reboot 前会打印一串
+`#00 pc ... InitFatalReboot / InitAborter ...` backtrace；这里**一行都没有**，
+而且 `Setting product property` 后面本该还有
+`ro.product.device / manufacturer / model / name` 四行（GSI 里只有
+`ro.product.vendor.*` 与 `ro.product.system.*`，没有裸 `ro.product.*`），也全没出现。
+也就是说死在设置 `ro.product.brand` 之后、打印 `ro.product.device` 之前。
+
+**当前尝试**（提交 `f0e2b07`）：在 first_stage 的 `/vendor/build.prop` 桩里直接把
+`ro.product.brand/device/manufacturer/model/name` 以及 `ro.build.fingerprint` 预置好，
+让 `property_initialize_ro_product_props()` 与 `property_derive_build_fingerprint()` 整个空转，
+看能否越过 6.13 这个点。若越过 → 至少排除该推导路径；若仍同点 reboot → 说明
+问题在 PropertySet 本身或之后紧邻的 `UmountDebugRamdisk()/fs_mgr_vendor_overlay_mount_all()/
+StartPropertyService()`。
+
+另注（Lineage 17.1 与 AOSP 10 的差异）：镜像里的 init 是 Lineage 17.1 版（带
+`PropertyServiceThread` + socketpair；`property_load_boot_defaults()` 内多一个
+`vendor_load_properties()` 钩子），init 字符串与 Lineage 源码对得上。
+
+### 3.12 第二轮定位：静默 reboot 的入口 vs 被吞掉的 INFO 日志（2026-12-19 深夜）
+
+**先排除两个假设**（两次实机，完全可复现）：
+
+| 提交 | 改动 | 日志 | 结果 |
+|---|---|---|---|
+| `f0e2b07` | vendor `build.prop` 预置 5 个 `ro.product.*` + `ro.build.fingerprint`，让推导整个空转 | `_dev/uart_921600_261219_214611.log` | 推导不再执行，但仍 6.139 `Failed to umount /debug_ramdisk` → 6.17 msdc power off（~40ms）重启 ❌ |
+| `1fe8571` | `init.k5.rc` 里每个阶段加 `write /dev/kmsg "K5RC: ..."` | `_dev/uart_921600_261219_220826.log` | **K5RC 一条都没打印**（连 action 队列都没进）→ 死在 `LoadBootScripts`/主循环之前 ❌ |
+
+所以问题不在属性推导，也不在 init.rc 内容，而在 `UmountDebugRamdisk()` 之后到主循环之前这段。
+
+**对 GSI 的 Lineage 17.1 `init` 做静态逆向**（`_dev/init_sym.elf`、`_dev/init_funcs.txt`、
+`_dev/init_plt.json`、capstone+pyelftools；`.gnu_debugdata` 里约 1308 个函数符号）：
+
+- `SecondStageMain`（0x34708）在 umount 之后的调用顺序（与源码逐条对上）：
+  `umount("/debug_ramdisk")` 失败只打 `LOG(ERROR)` →
+  `fs_mgr_vendor_overlay_mount_all()`（vndk=27 时 opendir 失败、空目录静默 return true）→
+  `export_oem_lock_status()`（`GetBoolProperty("ro.oem_unlock_supported", false)` 为假直接 return，静默）→
+  `StartPropertyService()` → `RegisterHandler(property_fd)` → `MountHandler` →
+  `set_usb_controller()`（/sys/class/udc 不存在，静默）→ `SetupMountNamespaces()` →
+  `InitializeSubcontexts()` → `LoadBootScripts()` → main loop。
+- `RebootSystem(cmd, target)`（0x4bc24）：**第一句就是** `LOG(INFO) << "Reboot ending, jumping to kernel"`，
+  但它被 `GetMinimumLogSeverity() <= 2`（INFO=2）包着；然后按 cmd 分派：
+  `ANDROID_RB_POWEROFF(0xdead0004)` → `reboot(RB_POWER_OFF)`；
+  `ANDROID_RB_RESTART2(0xdead0003)` → `syscall(__NR_reboot, 0xfee1dead, 0x28121969, LINUX_REBOOT_CMD_RESTART2, target.c_str())`；
+  `ANDROID_RB_THERMOFF(0xdead0002)` → 看 `ro.thermal_warmreset` 再 RESTART2/`reboot(RB_POWER_OFF)`；
+  返回则 `PLOG(ERROR) << "reboot call returned"` + `abort()`。
+- `InitFatalReboot()`（0x4bdd0）：`fork()`；**子进程 `sleep(5)` 后** `RebootSystem(ANDROID_RB_RESTART2, init_fatal_reboot_target)`；
+  **父进程** `Backtrace::Create/Unwind`，逐帧 `LOG(ERROR) << "#NN pc ..."`，然后同样 `RebootSystem(...)`。
+  `init_fatal_reboot_target` 默认 `"bootloader"`，可被 cmdline `androidboot.init_fatal_reboot_target=` 改（我们没设）。
+- 全 `.text` 扫描（16-bit BL/BLX 目标 + 函数边界匹配）：init 里通往 `reboot(2)` 的路径只有
+  `DoReboot`（`HandlePowerctlMessage` → 主循环 `if (do_shutdown)`）和 `InitFatalReboot`（LOG(FATAL) via `InitAborter`、
+  崩溃信号 handler），没有第三条路；`syscall(0x58)` 只在 `RebootSystem` 里。
+
+**关键复盘（`_dev/uart_921600_195541.log`，Duplicate prefix fatal 那次）**：
+`#06 pc ... _start_main` 打在 6.1033，6.1049 就是 `[msdc]msdc power off`（1.5ms 后），
+也就是说 `RebootSystem()` 紧接着执行了，但它的 `LOG(INFO) "Reboot ending"` **同样没出现在串口**。
+对照 libbase（Android 10 `base/logging.cpp`）：`gMinimumLogSeverity` 默认就是 `INFO(2)`，
+`KernelLogger` 把 INFO 写 `<6>` 到 `/dev/kmsg`、没有任何过滤；`LOG(INFO)` 唯一的门就是 `GetMinimumLogSeverity()<=2`。
+而 init 里只有 `do_loglevel`（init.rc 的 `loglevel` 命令）和 `handle_fstab` 调用 `SetMinimumLogSeverity`，
+那时都还没跑到。→ **结论：在这段 early second-stage 里，INFO 级日志事实上会被跳过**（机制尚未完全钉死，
+怀疑与 fatal/fork/backtrace 之后 libbase 的状态有关，待查；但它已被实机日志坐实）。
+因此「日志里没有 `Reboot start, reason:` / `Reboot ending` / `#00 pc` backtrace」**不能**再用来排除
+`DoReboot`/`InitFatalReboot` 路径 —— 这正是 3.11 里判断失误的地方。
+
+**内核栈的再核对**：三次静默重启与 195541 的 fatal 都是
+`SyS_reboot+0x1c0 → kernel_restart(buffer)`，`r4=ddca7e7c`（指向栈上 256B 的 buffer），
+oops 寄存器 `r8=fee1dead` → 都是 `LINUX_REBOOT_CMD_RESTART2` 且**带 target 串**（不是 `RESTART(NULL)` 分支）。
+另外重启时 device_shutdown 会踩到 `lm3642_init` 的空指针（`fl_uninit → lm3642_set_driver → lm3642_init+0x18`），
+那只是重启流程里的附带 oops（最后靠 MTK `ipanic ... exception reboot` 真的复位），不是根因。
+
+**下一步实验（提交 `d025a8b`，CI 3 分钟出包）**：`scripts/patch_bringup_dbg.py` 加第 4 段，给内核
+`kernel/reboot.c` 插 `K5DBG3`（pr_emerg）：
+1. `SyS_reboot` 入口：`pid/comm/magic1/magic2/cmd/arg`；
+2. `RESTART2` 在 `kernel_restart(buffer)` 前打印 `target=[...]`；
+3. `RESTART` 打印 `(no target)`。
+
+判读：`target=="bootloader"` → `InitFatalReboot`（fatal 或崩溃信号）；是 `reboot`/`recovery`/其它 →
+`DoReboot`（`sys.powerctl`）。`RESTART (no target)` → 另一条分支（`reboot(RB_POWER_OFF)` 之类不会到这）。
+
+### 3.13 第三轮：把「致命信号 + 用户态 fault PC」也塞进内核日志（K5DBG4，待实机）
+
+**再次核对 195541 旧日志**（`l195541.txt` 是 4 次启动拼在一起的，其中一次是
+`Unable to serialize property contexts: Duplicate prefix match detected for 'sys.powerctl'`
+→ `Failed to initialize property area` 的 fatal）：这次把原始行都看了 ——
+`init second stage started!`(INFO) **是打了的**，`#00..#06` 的 ERROR 帧也打了，
+偏偏 `RebootSystem` 的 `LOG(INFO) "Reboot ending, jumping to kernel"` 还是没打出来。
+说明 3.12 里「INFO 被跳过」更准确的说法是：**在 fatal/fork/backtrace 之后的 RebootSystem 里
+`GetMinimumLogSeverity()` 已 >2（≤4，因为 ERROR 帧能打）**；至于谁把 `gMinimumLogSeverity`
+抬到 3/4，暂时没找到（libbase.so 里只有 `SetMinimumLogSeverity` 能改，init 只在 `do_loglevel`/
+`handle_fstab` 调）；也不排除 `RebootSystem` 的日志在这条路径里被别的状态吞掉。
+反正确认：**不要再用「没看到 Reboot ending」来排除 RebootSystem 路径**。
+
+**静态再核对（真实 `/tmp/gsi10/init`，带符号表 `_dev/init_sym.elf`）**：
+- `SecondStageMain` 0x34718 一进来就 `bl InstallRebootSignalHandlers`（**无条件**，不是
+  `if (REBOOT_BOOTLOADER_ON_PANIC)` 那种编译期开关的形态），安装 SIGABRT/SIGBUS/SIGFPE/SIGILL/
+  SIGSEGV/SIGSTKFLT/SIGSYS/SIGTRAP handler（0x4bfd7）：`getpid()!=1` 就 `_exit(sig)`，pid 1 则直接
+  `InitFatalReboot()`（**没有任何 LOG(FATAL) 文案**）。
+- 另一条入口 `InitAborter`（0x6b0d9）在 `getpid()==1` 时也调 `InitFatalReboot`。
+  `InitFatalReboot` 的 fork 失败分支（fork 返回 -1）只调 `RebootSystem`，不打任何帧日志。
+- `RebootSystem` 日志分支检查 `GetMinimumLogSeverity()<=2`；`InitFatalReboot` 打 `#NN` 帧的
+  分支检查 `<=4`（ERROR=4）。所以「完全没有任何 #NN / Failed to unwind」有两种可能：
+  (a) 信号回调路径里 `Backtrace::NumFrames()==0` 且 Unwind 返回 true（静默空栈）；
+  (b) 走到 `fork` 失败分支；  (c) 根本不是 fatal/信号入口而走了别的路径。
+- 逐条核对 `SecondStageMain` 在 `umount("/debug_ramdisk")` 之后的调用（PLT 符号表：
+  `0x78c80 fs_mgr_vendor_overlay_mount_all`、`0x78030 GetBoolProperty`、`0x41b04 StartPropertyService`）：
+  `umount` 失败打 ERROR → `fs_mgr_vendor_overlay_mount_all()`（`ro.vndk.version=27` 时两个
+  `opendir` 都失败，空目录 return true，**无日志**）→ `export_oem_lock_status()` 内联为
+  `GetBoolProperty("ro.oem_unlock_supported", false)` 返回 false 直接跳过 → `StartPropertyService`:
+  先通过全局函数指针 `property_set`（此时是 `InitPropertySet`，**会走 HandlePropertySet 的
+  SELinux 权限检查**，和之前 `property_load_boot_defaults` 直接调静态 `PropertySet` 不同！）
+  set `ro.property_service.version=2`，然后 `socketpair(AF_UNIX, SOCK_SEQPACKET|SOCK_CLOEXEC)`、
+  `CreateSocket("/dev/socket/property_service")`、`listen`、起线程。这几个失败都会 `PLOG(FATAL)`
+  且文案能打印（195541 已证明 FATAL 可打）。所以若在 `StartPropertyService` 之前挂了却一条 FATAL
+  都没有，最可疑的是 **信号崩溃**（`property_set` 指针调用 / `selinux_check_access` /
+  `property_info_area->GetPropertyInfo` 的空指针之类），而不是 3.11 猜的普通属性值问题。
+
+**提交 `c517353`（CI `50505372896`，3 分钟 success）**：`scripts/patch_bringup_dbg.py` 加第 5 段
+（锚点均用从同一仓库 `alps-9.0` 拉的真实 `kernel/signal.c`、`arch/arm/mm/fault.c` 离线验证过各命中 1 次）：
+- `kernel/signal.c __send_signal()` 入口：送到 pid1 的致命信号打
+  `K5DBG4: sig=%d code=%d pid1=%s from=%s/%d`（SIGSEGV/BUS/ILL/ABRT/FPE/SYS/TRAP/TERM/KILL）；
+- `arch/arm/mm/fault.c __do_user_fault()`：pid1 用户态 fault 打
+  `K5DBG4: user_fault sig=%d addr=%08lx fsr=%08x pc=%08lx lr=%08lx sp=%08lx base=%08lx`
+  （base=mm->start_code，用来把 pc-base 对到 ELF 偏移，init 是 PIE）。
+判读：`sig=11`(SIGSEGV) 看 `pc` 落在 init 的哪个函数/还是 libc；`sig=6`(SIGABRT) 则是
+`abort()/CHECK` 一类；`sig=15`(SIGTERM) 说明有人给 init 发了信号；配合 K5DBG3 的
+`target=[...]` 可 100% 区分入口。产物 `_dev/flash/boot-c517353.img`（sha256 `88d040ef…`，
+7002112B，与 release asset digest 一致）。
+
+**当前阻塞：电池 SOC=4%，fastboot 拒刷**：`Sending 'boot' ... FAILED (remote: 'low power, need battery charging.')`。
+从 23:11 到 23:38 连续重试 25+ 次、约 27 分钟一直 low power，说明**在 fastboot 里连 USB 并没有把电充上去**
+（或充电极慢）；需接充电头充一段时间（或用户手动换充电器），充够再跑
+`python scripts/flash_gsi.py --boot _dev/flash/boot-c517353.img --port COM59 --capture 30 --wait 10`。
+另：本地 git 提交 `9001548` 与远端 `c517353` 内容相同但 hash 不同（GitHub 代理 `git push` 反复
+`CONNECT tunnel failed 502`，改用 GitHub Contents API 提交的文件；后续记得 fetch/reset 对齐）。
+
 ---
 
 ## 4. 刷机踩的坑
@@ -324,7 +563,16 @@ system 里是 LineageOS 17.1 MT6580 GSI。
 | `FAILED (remote: 'Unknown chunk type')` | fastboot 37 会把大镜像自动转 sparse，MTK LK 不认某些块类型 | `scripts/mk_sparse.py` 自己转，**只含 0xCAC1 raw 块** |
 | `Invalid sparse file format at data block at 40` | sparse 块头写成了 16 字节（规范是 12） | 修正块头：type(2)+reserved(2)+chunk_sz(4)+total_sz(4) |
 | release 直链下载经常只有一半 | 代理在 4MB 附近掐断 | `scripts/fetch_asset.sh` 用 `curl -C -` 断点续传，比对字节数 |
+| 续传脚本用完字节数对但镜像坏了 | `curl -C -` 重定向/续传位置错位，把半截文件当已下载前缀继续拼 | **必须用 `scripts/dl_asset.py`**：1MB 一段显式 `Range`，校验 206+长度；下完再对 `sha256` == release asset 的 `digest` 字段 |
+| 坏 boot 刷进去表现为 kernel **完全没输出** | LK 打完 `jump to linux kernel 32Bit` 后串口全静音，30s 无任何内核行（不是 hang 在 init，是内核根本没起来） | 校验镜像 sha256 后在刷；看到"静默在 jump 之后"先怀疑镜像损坏 |
 | 大镜像不方便反复传 | — | `max-download-size = 128MB`，fastboot 会自动分包 |
+| `fastboot flash boot` 报 `FAILED (remote: 'low power, need battery charging.')` | 电池电量过低（之前串口里 `SOC=(4,4)`），LK 拒绝写分区 | 先接充电头充到阈值；**fastboot 模式下连电脑 USB 27 分钟一直 low power（基本不充/极慢）**，不要靠它 |
+| GitHub 代理偶发 `CONNECT tunnel failed 502` / `HTTP2 framing` / `unexpected eof`，`git push` 失败 | 本机到 github.com 的代理不稳（api.github.com 仍 200） | 重试；或直接用 GitHub Contents API（`PUT /repos/.../contents/<path>` 带 token）提交，CI 照常触发 |
+
+**CI 缓存（2026-12-19 开启）**：`.github/workflows/build-mt6580-kernel.yml` 里
+`actions/cache@v4` 缓存两样东西：交叉工具链（固定 key `k5-tc-lineage19.1-v1`，
+命中就跳过 clone）+ ccache（key `k5-ccache-<kernel_ref>-<run_id>`，滚动恢复），
+`make CC="ccache ${CROSS}gcc"`。首次 `877d560b` 全量约 7 分钟，后续应明显缩短。
 
 一个很有用的性质：**LK 有启动失败自愈**。坏内核连续几次看门狗复位后，
 会自动恢复出厂 boot 分区，并且常常直接停在 `FASTBOOT MODE` 等刷机；
@@ -356,16 +604,31 @@ userdata p21（4.09G，已重新格式化）**。前 17 项一个字节没动，
 > 教训：改完 GPT 之后，**fstab 里的分区号必须跟着后移**（见第 1 节编号陷阱），
 > 否则 `/data` 会挂到 256M 的 cache 上。这次已同步修好。
 
-### 5.2 SD 卡启动：软件层面是断的
+**2026-12-19 第二次改表（vendor 512M → 256M，省 eMMC）**：细节见第 1 节末尾表格。
+`scripts/make_gpt.py` 已改完并生成、上传 `k5-assets`；**设备上还没装**，
+等 init 跑通后走 `build:gpt` 安装器，装完记得重新格式化新的 p21 userdata
+（起始 0x588000 / 长度 0x8AFC00 / 4.34G）。system 完全不动。
 
-`lk.img` 里搜 `msdc1` / `mmc1` **0 次命中**：分区表、`part_get_info`、文件系统
-全绑在 msdc0（eMMC）上，SD 槽走 msdc1，LK 眼里只是一块数据盘。
-启动介质由 preloader 的 DWS/EMI 配置和硬件 strapping 决定，出货即固定 eMMC。
+### 5.2 SD 卡启动：软件层面是断的（2026-12-19 调查结论）
 
-**但目标可以换个方式达成**（同样不磨损 eMMC 寿命）：
+用户要求"先测试 SD 卡能不能当启动盘"。分三层查完，结论：**不能从 SD 卡引导启动，
+但能把 /data（乃至 /system）放到 SD 卡当数据盘用**。
+
+| 层 | 证据 | 结论 |
+|---|---|---|
+| LK | `lk.img` 里 `MSDC1` 仅 2 处，都是 `delete node mediatek,MSDC1`（删 DT 节点）；`msdc1/mmc1` 与分区访问 0 命中；有 `"factory image doesn't exist in SD card"` / `"please make sure the image is put in SD card"` 字符串，只用于 **factory.img（工厂镜像）** 流程 | ❌ 正常启动无 SD 引导路径，只认 msdc0(eMMC) |
+| 内核 msdc1 | dts：`host_function = MSDC_SD`、`cd-gpios = <&pio 3 0>`、`cd_level = MSDC_CD_LOW`；日志 `[msdc]DT probe msdc1!`、`Got CD GPIO`、`device renamed to externdevice` | ✅ SD 控制器正常 probe |
+| 实测识别 | 旧日志 `_dev/uart_921600_261213_130345.log`：`mmc1: new ultra high speed SDR104 SDHC card`、`mmcblk1: mmc1:0001 SD16G 7.50 GiB`（无分区表）；探测在开机 7~9s，最近几轮 3~4s 就重启所以等不到 | ✅ 卡能识别，只是没有分区表 |
+
+AOSP 10 `fs_mgr_mount_all()` 对 fstab 里带 `formattable` 的项：分区 `partition_wiped()`
+为真（或整盘无分区表/全零，且 errno 不是 EBUSY/EACCES）时会自动 `fs_mgr_do_format()`
+mkfs ext4 再重试挂载 → 把 `/data` 指到 mmcblk1 的方案可行，卡需有分区表或被擦空。
+
+**仍可走的路**（同样不磨损 eMMC 寿命）：
 
 1. **把 `/data` 放到 SD 卡**：改 ramdisk 里的 `fstab.mt6580`，`/data` 指向
-   `/dev/block/mmcblk1p1`（或整卡 `mmcblk1`）。日常写入全落在 SD，eMMC 只读。
+   `/dev/block/mmcblk1p1`（带 `wait,check,formattable`，首次自动格式化）；
+   日常写入全落在 SD，eMMC 只读。
 2. **进一步把 `/system` 也放到 SD**：同样改 fstab，system 从 SD 挂载，
    升级系统就是换一张卡 —— 这是"一个字节都不写 eMMC"的终极形态。
    代价是 SD 随机读比 eMMC 慢，首次启动和 dex2oat 会明显变慢。
@@ -379,11 +642,15 @@ userdata p21（4.09G，已重新格式化）**。前 17 项一个字节没动，
 ## 6. 常用命令速查
 
 ```bash
-# 串口抓日志（CH340, COM61, 921600 8N1）
-python scripts/uart_capture.py COM61 921600 120
+# 串口抓日志（CH340 重新枚举后是 COM59，不是以前的 COM61；921600 8N1）
+python scripts/uart_capture.py COM59 921600 30
 
-# 断点续传下载 CI 产物
-GITHUB_TOKEN=xxx bash scripts/fetch_asset.sh <asset_id> <size> out.img
+# 下载 CI 产物（1MB 分段 Range，自动校验长度；下完比对 sha256 == release asset digest）
+GITHUB_TOKEN=xxx python scripts/dl_asset.py <asset_id> Ralsei2011/listenner-k5 out.img [size]
+sha256sum out.img    # 必须等于 API 里该 asset 的 digest: sha256:...
+
+# 刷 boot 并抓 30s 串口
+python scripts/flash_gsi.py --boot _dev/flash/boot-<sha>.img --port COM59 --capture 30 --wait 10
 
 # raw ext4 → 只含 raw 块的 sparse（LK 认这个）
 python scripts/mk_sparse.py system.img system.simg --chunk 120M
