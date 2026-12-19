@@ -311,10 +311,80 @@ def main():
     else:
         print("[dbg] !! 没有 kernel/reboot.c:", p4)
 
-    total = len(applied) + len(applied2) + len(applied3) + len(applied4)
-    print(f"[dbg] 本次打了 {len(applied)}+{len(applied2)}+{len(applied3)}+{len(applied4)} 个标记"
-          f"（init/main.c + arm/mm/init.c + mm/page_alloc.c + kernel/reboot.c）")
-    if len(applied) < 6 or not applied2 or not applied3 or len(applied4) < 3:
+    # ================= 第五轮：init 静默 reboot 之前到底收到了什么 =================
+    # 第三轮已确认 init 是自己调 reboot(2) 的（LINUX_REBOOT_CMD_RESTART2）。
+    # Lineage17 init 的 SecondStageMain 一进来就无条件 InstallRebootSignalHandlers()
+    # （0x34718 bl InstallRebootSignalHandlers，不是条件分支），SIGSEGV/SIGABRT/
+    # SIGBUS/SIGILL/SIGFPE/SIGTRAP/SIGSYS 都会走：
+    #   signal handler -> InitFatalReboot -> RebootSystem(RESTART2,"bootloader")
+    # 而这条路径完全没有 LOG(FATAL) 文案，串口在 umount 后就彻底安静了。
+    # 另一条入口 InitAborter（LOG(FATAL)->InitFatalReboot）也一样静默。
+    # 所以内核侧把「送到 pid 1 的致命信号」和「用户态 fault 的 PC/LR/SP」
+    # 直接打出来，一次就能分清是哪种崩溃、崩在 init 还是 libc 里。
+    applied5 = []
+    p5 = kdir / "kernel" / "signal.c"
+    if p5.is_file():
+        s5 = p5.read_text(encoding="utf-8", errors="replace")
+        s5 = rep(
+            s5,
+            "static int __send_signal(int sig, struct siginfo *info, struct task_struct *t,\n"
+            "\t\t\tint group, int from_ancestor_ns)\n"
+            "{\n"
+            "\tstruct sigpending *pending;\n"
+            "\tstruct sigqueue *q;\n"
+            "\tint override_rlimit;\n"
+            "\tint ret = 0, result;\n"
+            "\n"
+            "\tassert_spin_locked(&t->sighand->siglock);\n",
+            "static int __send_signal(int sig, struct siginfo *info, struct task_struct *t,\n"
+            "\t\t\tint group, int from_ancestor_ns)\n"
+            "{\n"
+            "\tstruct sigpending *pending;\n"
+            "\tstruct sigqueue *q;\n"
+            "\tint override_rlimit;\n"
+            "\tint ret = 0, result;\n"
+            "\n"
+            "\tassert_spin_locked(&t->sighand->siglock);\n"
+            "\tif (t->pid == 1 && (sig == SIGSEGV || sig == SIGBUS || sig == SIGILL ||\n"
+            "\t\t\t    sig == SIGABRT || sig == SIGFPE || sig == SIGSYS ||\n"
+            "\t\t\t    sig == SIGTRAP || sig == SIGTERM || sig == SIGKILL))\n"
+            "\t\tpr_emerg(\"K5DBG4: sig=%d code=%d pid1=%s from=%s/%d\\n\",\n"
+            "\t\t\t sig, ((unsigned long)info > 1) ? info->si_code : -1,\n"
+            "\t\t\t t->comm, current->comm, current->pid);\n",
+            "kernel/signal.c __send_signal 入口",
+            applied5,
+        )
+        p5.write_text(s5, encoding="utf-8")
+    else:
+        print("[dbg] !! 没有 kernel/signal.c:", p5)
+
+    p6 = kdir / "arch" / "arm" / "mm" / "fault.c"
+    if p6.is_file():
+        s6 = p6.read_text(encoding="utf-8", errors="replace")
+        s6 = rep(
+            s6,
+            "\ttsk->thread.address = addr;\n"
+            "\ttsk->thread.error_code = fsr;\n"
+            "\ttsk->thread.trap_no = 14;\n",
+            "\tif (tsk->pid == 1)\n"
+            "\t\tpr_emerg(\"K5DBG4: user_fault sig=%d addr=%08lx fsr=%08x pc=%08lx lr=%08lx sp=%08lx base=%08lx\\n\",\n"
+            "\t\t\t sig, addr, fsr, regs->ARM_pc, regs->ARM_lr, regs->ARM_sp,\n"
+            "\t\t\t tsk->mm ? (unsigned long)tsk->mm->start_code : 0UL);\n"
+            "\ttsk->thread.address = addr;\n"
+            "\ttsk->thread.error_code = fsr;\n"
+            "\ttsk->thread.trap_no = 14;\n",
+            "arch/arm/mm/fault.c __do_user_fault",
+            applied5,
+        )
+        p6.write_text(s6, encoding="utf-8")
+    else:
+        print("[dbg] !! 没有 arch/arm/mm/fault.c:", p6)
+
+    total = len(applied) + len(applied2) + len(applied3) + len(applied4) + len(applied5)
+    print(f"[dbg] 本次打了 {len(applied)}+{len(applied2)}+{len(applied3)}+{len(applied4)}+{len(applied5)} 个标记"
+          f"（init/main.c + arm/mm/init.c + mm/page_alloc.c + kernel/reboot.c"
+          f" + kernel/signal.c + arm/mm/fault.c）")
+    if len(applied) < 6 or not applied2 or not applied3 or len(applied4) < 3 or len(applied5) < 2:
         print("[dbg] !! 标记不全，源码版本可能不对，宁可不编也别产出误导的日志")
         return 1
     return 0
