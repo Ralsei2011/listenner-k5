@@ -11,10 +11,12 @@
 # 去掉所有写 sysfs / 硬件相关的语句——K5 没那些节点，写了只会报错。
 
 on early-init
+    write /dev/kmsg "K5RC: early-init"
     mkdir /dev/socket 0755 root root
     start ueventd
 
 on init
+    write /dev/kmsg "K5RC: init"
     sysclktz 0
     mkdir /mnt 0771 root root
     mkdir /mnt/vendor 0700 root root
@@ -26,11 +28,14 @@ on early-fs
 on fs
 on post-fs
 on late-fs
+    write /dev/kmsg "K5RC: late-fs"
 on post-fs-data
+    write /dev/kmsg "K5RC: post-fs-data"
     mkdir /data/misc 01771 system misc
     mkdir /data/property 0700 root root
 on early-boot
 on boot
+    write /dev/kmsg "K5RC: boot"
     class_start core
     class_start main
     class_start late_start
@@ -46,3 +51,14 @@ service ueventd /system/bin/ueventd
     critical
     seclabel u:r:ueventd:s0
     shutdown critical
+
+on late-init
+    write /dev/kmsg "K5RC: late-init"
+    trigger early-fs
+    trigger fs
+    trigger post-fs
+    trigger late-fs
+    trigger post-fs-data
+    trigger zygote-start
+    trigger early-boot
+    trigger boot
