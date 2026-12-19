@@ -352,6 +352,19 @@ void _start(void)
 			       "ro.product.vendor.device=k5\n"
 			       "ro.product.vendor.manufacturer=k5\n"
 			       "ro.product.vendor.model=K5\n"
+			       /* 2026-12-19 实测：init second stage 过完 property 加载后，
+				* 在 property_initialize_ro_product_props() 打完
+				*   Setting product property ro.product.brand to 'Android'
+				* 40ms 内直接 reboot（无任何 fatal/backtrace/错误日志）。
+				* 先把 5 个 ro.product.* 基属性 + ro.build.fingerprint 预置好，
+				* 让该函数和 property_derive_build_fingerprint() 整个空转，
+				* 看启动能否越过这个点。 */
+			       "ro.product.brand=Android\n"
+			       "ro.product.device=k5\n"
+			       "ro.product.manufacturer=k5\n"
+			       "ro.product.model=K5\n"
+			       "ro.product.name=k5\n"
+			       "ro.build.fingerprint=Android/k5/k5:10/QQ3A.200805.001/k5:userdebug/test-keys\n"
 			       "ro.vndk.version=27\n", 0644);
 		hexline("[k5fs] vendor/build.prop write=", (u32)(r < 0 ? -r : 0));
 	}

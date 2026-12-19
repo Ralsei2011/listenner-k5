@@ -56,10 +56,10 @@ LAYOUT = [
     ("oemkeystore", 0x04C000, 0x001000),
     ("secro",       0x04D000, 0x003000),
     ("keystore",    0x050000, 0x004000),
-    ("system",      0x054000, 0x434000),   # 2.10 GiB
-    ("vendor",      0x488000, 0x100000),   # 512 MiB（新增）
-    ("cache",       0x588000, 0x080000),   # 256 MiB
-    ("userdata",    0x608000, 0x82FC00),   # 4.09 GiB
+    ("system",      0x054000, 0x434000),   # 2.10 GiB（保持不动）
+    ("vendor",      0x488000, 0x080000),   # 256 MiB（2026-12-19：512M → 256M，用不到那么大）
+    ("cache",       0x508000, 0x080000),   # 256 MiB（随之前移 256M）
+    ("userdata",    0x588000, 0x8AFC00),   # 4.34 GiB（收回 vendor 让出的 256M）
     ("flashinfo",   0xE37C00, 0x008000),
 ]
 
