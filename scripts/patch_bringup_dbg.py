@@ -245,10 +245,76 @@ def main():
     else:
         print("[dbg] !! 没有 mm/page_alloc.c:", p3)
 
-    total = len(applied) + len(applied2) + len(applied3)
-    print(f"[dbg] 本次打了 {len(applied)}+{len(applied2)}+{len(applied3)} 个标记"
-          f"（init/main.c + arm/mm/init.c + mm/page_alloc.c）")
-    if len(applied) < 6 or not applied2 or not applied3:
+    # ================= 第四轮：从内核侧确认静默 reboot 是谁点的 =================
+    # 实机现象（2026-12-19，f0e2b07 / 1fe8571）：second stage init 在
+    #   Failed to umount /debug_ramdisk
+    # 之后约 40ms 静默重启；内核 oops 栈显示 pid 1 自己走到
+    #   SyS_reboot+0x1c0 -> kernel_restart(buffer)   （即 RESTART2，带 target 串）
+    # 而 init 里所有 RebootSystem() 路径都先打 LOG(INFO)：
+    #   "Reboot ending, jumping to kernel" / DoReboot 的 "Reboot start, reason: ..."，
+    # 串口里一行都没有。且 195541 那次 LOG(FATAL)->InitFatalReboot 同样没打出
+    # "Reboot ending"（RebootSystem 里的 INFO 判断 GetMinimumLogSeverity()>2 被跳过），
+    # 说明「没看到 Reboot ... 日志」并不能排除 RebootSystem 路径。
+    # 所以只能从内核侧把真实参数打出来：
+    #   - cmd：RESTART(0x01234567) 还是 RESTART2(0xa1b2c3d4)
+    #   - RESTART2 的 target 串：
+    #       * InitFatalReboot 用 init_fatal_reboot_target，默认 "bootloader"
+    #         （cmdline androidboot.init_fatal_reboot_target= 可改，我们没设）；
+    #       * DoReboot 用 sys.powerctl 解析出的 rebootTarget（"reboot"/"recovery" 等）。
+    # 两者取值不同，一眼就能分出是 fatal 路径还是 powerctl 路径。
+    applied4 = []
+    p4 = kdir / "kernel" / "reboot.c"
+    if p4.is_file():
+        s4 = p4.read_text(encoding="utf-8", errors="replace")
+        s4 = rep(
+            s4,
+            "SYSCALL_DEFINE4(reboot, int, magic1, int, magic2, unsigned int, cmd,\n"
+            "\t\tvoid __user *, arg)\n"
+            "{\n"
+            "\tstruct pid_namespace *pid_ns = task_active_pid_ns(current);\n"
+            "\tchar buffer[256];\n"
+            "\tint ret = 0;\n",
+            "SYSCALL_DEFINE4(reboot, int, magic1, int, magic2, unsigned int, cmd,\n"
+            "\t\tvoid __user *, arg)\n"
+            "{\n"
+            "\tstruct pid_namespace *pid_ns = task_active_pid_ns(current);\n"
+            "\tchar buffer[256];\n"
+            "\tint ret = 0;\n"
+            "\tpr_emerg(\"K5DBG3: reboot(2) pid=%d comm=%s magic1=%x magic2=%x cmd=%x arg=%p\\n\",\n"
+            "\t\t current->pid, current->comm, magic1, magic2, cmd, arg);\n",
+            "kernel/reboot.c SyS_reboot 入口",
+            applied4,
+        )
+        s4 = rep(
+            s4,
+            "\t\tbuffer[sizeof(buffer) - 1] = '\\0';\n"
+            "\n"
+            "\t\tkernel_restart(buffer);\n",
+            "\t\tbuffer[sizeof(buffer) - 1] = '\\0';\n"
+            "\n"
+            "\t\tpr_emerg(\"K5DBG3: RESTART2 target=[%s]\\n\", buffer);\n"
+            "\t\tkernel_restart(buffer);\n",
+            "kernel/reboot.c RESTART2 target",
+            applied4,
+        )
+        s4 = rep(
+            s4,
+            "\tcase LINUX_REBOOT_CMD_RESTART:\n"
+            "\t\tkernel_restart(NULL);\n",
+            "\tcase LINUX_REBOOT_CMD_RESTART:\n"
+            "\t\tpr_emerg(\"K5DBG3: RESTART (no target)\\n\");\n"
+            "\t\tkernel_restart(NULL);\n",
+            "kernel/reboot.c RESTART",
+            applied4,
+        )
+        p4.write_text(s4, encoding="utf-8")
+    else:
+        print("[dbg] !! 没有 kernel/reboot.c:", p4)
+
+    total = len(applied) + len(applied2) + len(applied3) + len(applied4)
+    print(f"[dbg] 本次打了 {len(applied)}+{len(applied2)}+{len(applied3)}+{len(applied4)} 个标记"
+          f"（init/main.c + arm/mm/init.c + mm/page_alloc.c + kernel/reboot.c）")
+    if len(applied) < 6 or not applied2 or not applied3 or len(applied4) < 3:
         print("[dbg] !! 标记不全，源码版本可能不对，宁可不编也别产出误导的日志")
         return 1
     return 0
