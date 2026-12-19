@@ -277,10 +277,16 @@ void _start(void)
 	 * 所以把 vendor 侧这几个文件补齐，给出一个"像真机"的 vendor。 */
 	mkdir_("/vendor/etc/selinux");
 	if (sys5(SYS_open, (long)"/vendor/etc/selinux/vendor_property_contexts", 0, 0, 0, 0) < 0) {
-		/* 至少把 sys.powerctl 等关键 key 标上类型；其余规则沿用 plat 默认即可 */
+		/* 2026-12-19 实测教训：vendor_property_contexts 里**不能重复** plat 已定义的
+		 * 前缀。之前写了 sys.powerctl / vendor. 两行，plat_property_contexts
+		 * 里都有，init 当场：
+		 *   Unable to serialize property contexts: Duplicate prefix match detected
+		 *   → InitFatalReboot → 重启。
+		 * plat 已有 `* → default_prop` 兜底，且 ro.vendor./ro.product./ro.vndk
+		 * 都在 plat 里有归属，所以这里空规则占位即可（只为消除 Could not read
+		 * properties 警告）。 */
 		r = write_file("/vendor/etc/selinux/vendor_property_contexts",
-			       "sys.powerctl            u:object_r:powerctl_prop:s0\n"
-			       "vendor.                 u:object_r:vendor_prop:s0\n",
+			       "# k5: no vendor-specific property contexts (all covered by plat)\n",
 			       0644);
 		hexline("[k5fs] vendor_property_contexts write=", (u32)(r < 0 ? -r : 0));
 	}
