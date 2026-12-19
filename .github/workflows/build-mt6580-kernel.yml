@@ -59,7 +59,7 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq build-essential bc bison flex libssl-dev \
-            libelf-dev device-tree-compiler zip unzip rsync wget
+            libelf-dev device-tree-compiler zip unzip rsync wget ccache
           # AOSP GCC 4.9 预编译工具链是 32 位宿主程序，需要 i386 运行库
           sudo dpkg --add-architecture i386 || true
           sudo apt-get update -qq
@@ -73,7 +73,23 @@ jobs:
             mkdir -p "$WORK"
           fi
           echo "WORK=$WORK" >> "$GITHUB_ENV"
+          mkdir -p "$WORK/ccache"
+          echo "CCACHE_DIR=$WORK/ccache" >> "$GITHUB_ENV"
           df -h "$WORK"
+
+      - name: 3.1 缓存交叉工具链（固定 key，命中就跳过 clone）
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.WORK }}/tc
+          key: k5-tc-lineage19.1-v1
+
+      - name: 3.2 恢复/保存 ccache 编译缓存（按 kernel_ref 滚动）
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.WORK }}/ccache
+          key: k5-ccache-${{ inputs.kernel_ref || 'alps-9.0' }}-${{ github.run_id }}
+          restore-keys: |
+            k5-ccache-${{ inputs.kernel_ref || 'alps-9.0' }}-
 
       - name: 4. 加 swap（7G 内存编内核容易 OOM）
         run: |
@@ -89,9 +105,13 @@ jobs:
         run: |
           set +e
           cd "$WORK"
-          rm -rf tc
-          git clone --depth=1 -b lineage-19.1 \
-            https://github.com/LineageOS/android_prebuilts_gcc_linux-x86_arm_arm-linux-androideabi-4.9 tc
+          if tc/bin/arm-linux-androideabi-gcc --version >/dev/null 2>&1; then
+            echo "工具链命中缓存，跳过 clone"
+          else
+            rm -rf tc
+            git clone --depth=1 -b lineage-19.1 \
+              https://github.com/LineageOS/android_prebuilts_gcc_linux-x86_arm_arm-linux-androideabi-4.9 tc
+          fi
           if tc/bin/arm-linux-androideabi-gcc --version >/dev/null 2>&1; then
             echo "CROSS=$WORK/tc/bin/arm-linux-androideabi-" >> "$GITHUB_ENV"
             echo "工具链 OK: AOSP prebuilt GCC 4.9"
@@ -360,9 +380,14 @@ jobs:
           set -o pipefail
           cd "$WORK/kernel"
           export ARCH=arm CROSS_COMPILE="$CROSS"
+          # ccache：内核源码每次都是新鲜 clone（mtime 全新），Kbuild 的角度等于全量编译，
+          # 但源码内容没变时 preprocessed hash 一致，ccache 直接命中上次的目标文件。
+          ccache -M 2G >/dev/null 2>&1 || true
+          ccache -z >/dev/null 2>&1 || true
           # zImage-dtb 依赖 dts/k5_bsp.dtb，会自动把设备树拼到 zImage 尾部。
           # -fcommon：老内核的 dtc 在 GCC 10+ 下会报 yylloc 重复定义（宿主工具也要加）
           make O=out -j"$(nproc --ignore=1)" \
+            CC="ccache ${CROSS}gcc" \
             KCFLAGS="-Wno-error -fcommon" \
             HOSTCFLAGS="-fcommon -Wno-error" \
             zImage-dtb >> build.log 2>&1 || {
@@ -370,6 +395,7 @@ jobs:
               tail -n 80 build.log
               exit 1
             }
+          ccache -s | tee -a build.log || true
           echo "编译通过，产物："
           ls -lh out/arch/arm/boot/zImage* out/arch/arm/boot/dts/*.dtb 2>/dev/null
 

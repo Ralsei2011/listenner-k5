@@ -41,6 +41,7 @@ typedef unsigned int u32;
 #define SYS_mkdir      39
 #define SYS_dup2       63
 #define SYS_reboot     88
+#define SYS_nanosleep 162
 
 #define MS_RDONLY       1
 #define MS_REMOUNT     32
@@ -163,6 +164,39 @@ static long write_file(const char *path, const char *content, u32 mode)
 	return 0;
 }
 
+/* ARM32 struct timespec: { long tv_sec; long tv_nsec; } */
+static void msleep_(u32 ms)
+{
+	u32 ts[2];
+	ts[0] = ms / 1000;
+	ts[1] = (ms % 1000) * 1000000u;
+	sys5(SYS_nanosleep, (long)ts, 0, 0, 0, 0);
+}
+
+/* 等块设备就绪：eMMC probe 与 init 是并行异步的。实测冷启动时会出现
+ *   [k5fs] MOUNT /system FAILED err=0x06 (ENXIO)
+ * 紧接着 5ms 后内核才打印
+ *   mmc0: new HS200 MMC card ... / mmcblk0: p1 ... p22
+ * 说明 first-stage 跑得比 mmc 枚举还早，挂载必然 ENXIO。
+ * 这里轮询 open() 该分区，直到设备注册成功（打开成功）或超时（最多 8s）。 */
+static long wait_blk(const char *path, u32 max_ms)
+{
+	u32 waited = 0;
+	long last = -1;
+	for (;;) {
+		long fd = sys5(SYS_open, (long)path, 0, 0, 0, 0);
+		if (fd >= 0) {
+			sys5(SYS_close, fd, 0, 0, 0, 0);
+			return waited;   /* >=0: 等了多少 ms */
+		}
+		last = fd;
+		if (waited >= max_ms)
+			return last;     /* 负值: 仍失败 */
+		msleep_(20);
+		waited += 20;
+	}
+}
+
 void _start(void)
 {
 	long r;
@@ -211,6 +245,12 @@ void _start(void)
 
 	/* ---- 2. /system ---- */
 	mkdir_("/system");
+	/* 先等 eMMC 枚举完（见 wait_blk 注释），否则冷启动竞态直接 ENXIO。 */
+	r = wait_blk("/dev/block/mmcblk0p18", 8000);
+	if (r >= 0)
+		hexline("[k5fs] wait mmcblk0p18 ok ms=", (u32)r);
+	else
+		hexline("[k5fs] wait mmcblk0p18 FAILED err=", (u32)(-r));
 	r = do_mount("/dev/block/mmcblk0p18", "/system", "ext4", MS_RDONLY);
 	if (r < 0) {
 		hexline("[k5fs] MOUNT /system FAILED err=", (u32)(-r));
