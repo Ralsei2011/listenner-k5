@@ -554,6 +554,30 @@ oops 寄存器 `r8=fee1dead` → 都是 `LINUX_REBOOT_CMD_RESTART2` 且**带 tar
 另：本地 git 提交 `9001548` 与远端 `c517353` 内容相同但 hash 不同（GitHub 代理 `git push` 反复
 `CONNECT tunnel failed 502`，改用 GitHub Contents API 提交的文件；后续记得 fetch/reset 对齐）。
 
+### 3.14 不是菜单问题：电池欠压 <= CLV(3450mV) 被 LK 拦住（2026-12-20 上午）
+
+用户 12-20 上午反馈：按住电源重启后按音量上进入「模式选择菜单」（正常启动/recovery/fastboot），
+音量上选择、音量下确认，三个模式都会「一确认就强制重启」。抓 COM59 10 分钟日志
+（`_dev/uart_921600_261220_menu.log`）实锤：
+
+- 菜单按键本身正常：`[VOL_UP]Key Detect, current select:1/2/0` 每 600ms 正常轮转；
+- 确认后 LK 在 `mt65xx_bat_init` 判电量：
+  ```
+  [mt65xx_bat_init] check VBAT=3255 mV with 3450 mV
+  [BATTERY] battery voltage(3255mV) <= CLV ! Can not Boot Linux Kernel !!
+  ```
+  条件为 **VBAT <= 3450mV** 即拒绝引导，随后走 `Kernel Low Battery Power Off Charging Mode` / 复位
+  —— 三个模式都一样，因为任何模式都要过这一关；
+- 充电状态：preloader `check VBAT=3296 mV with 3300 mV, start charging...` → `3441 mV ... stop charging`，
+  在 ~3290↔3450mV 之间来回，**始终越不过 3450**；内核充电线程也只见 `SOC=0/1`、`Pre-CC mode charge`；
+- 仅有两次 VBAT 刚好到 3450 被放行（日志 `lk boot mode = 9 ... jump to linux kernel`），
+  随后 GSI init 仍是在 `Failed to umount /debug_ramdisk` → `msdc power off` → oops → `SyS_reboot+0x1c0`
+  （第 1 次实机崩溃点与 12-19 两轮完全一致，说明根因 bug 还在）；
+- fastboot `low power, need battery charging.` 是同一原因（LK 下载前电量门槛）。
+
+结论：电池老化/电量耗尽，VBAT 卡在 3.3~3.45V 临界线（CLV=3.45V）以下；需更换电池或用外置充电器
+把电池充起来。LK 低电充电模式本身只会在 3300↔3450mV 间充放，靠它很难自行越线。
+
 ---
 
 ## 4. 刷机踩的坑
