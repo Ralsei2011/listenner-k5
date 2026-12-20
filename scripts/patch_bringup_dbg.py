@@ -287,12 +287,37 @@ def main():
         )
         s4 = rep(
             s4,
+            "#include <linux/ctype.h>\n",
+            "#include <linux/ctype.h>\n"
+            "#include <asm/ptrace.h>\n"
+            "#include <linux/mm.h>\n",
+            "kernel/reboot.c 增加 ptrace/mm 头文件",
+            applied4,
+        )
+        s4 = rep(
+            s4,
             "\t\tbuffer[sizeof(buffer) - 1] = '\\0';\n"
             "\n"
             "\t\tkernel_restart(buffer);\n",
             "\t\tbuffer[sizeof(buffer) - 1] = '\\0';\n"
             "\n"
             "\t\tpr_emerg(\"K5DBG3: RESTART2 target=[%s]\\n\", buffer);\n"
+            "\t\t{\n"
+            "\t\t\tstruct pt_regs *uregs = current_pt_regs();\n"
+            "\t\t\tunsigned long stk[48];\n"
+            "\t\t\tint si;\n"
+            "\n"
+            "\t\t\tpr_emerg(\"K5DBG3: lr=%08lx pc=%08lx sp=%08lx base=%08lx\\n\",\n"
+            "\t\t\t\t (unsigned long)uregs->ARM_lr, (unsigned long)uregs->ARM_pc,\n"
+            "\t\t\t\t (unsigned long)uregs->ARM_sp,\n"
+            "\t\t\t\t current->mm ? (unsigned long)current->mm->start_code : 0UL);\n"
+            "\t\t\tif (copy_from_user(stk, (void __user *)uregs->ARM_sp, sizeof(stk)) == 0) {\n"
+            "\t\t\t\tfor (si = 0; si < 48; si++)\n"
+            "\t\t\t\t\tpr_emerg(\"K5DBG3: stk[%02d]=%08lx\\n\", si, stk[si]);\n"
+            "\t\t\t} else {\n"
+            "\t\t\t\tpr_emerg(\"K5DBG3: stack copy_from_user failed\\n\");\n"
+            "\t\t\t}\n"
+            "\t\t}\n"
             "\t\tkernel_restart(buffer);\n",
             "kernel/reboot.c RESTART2 target",
             applied4,
@@ -380,11 +405,43 @@ def main():
     else:
         print("[dbg] !! 没有 arch/arm/mm/fault.c:", p6)
 
-    total = len(applied) + len(applied2) + len(applied3) + len(applied4) + len(applied5)
-    print(f"[dbg] 本次打了 {len(applied)}+{len(applied2)}+{len(applied3)}+{len(applied4)}+{len(applied5)} 个标记"
+    # ================= 第六轮：区分 InitFatalReboot（会 fork）还是 DoReboot（不 fork） =================
+    # K5DBG3 实测：52 次启动的 RESTART2 target 全是 "recovery"。Lineage17 init 里
+    # init_fatal_reboot_target 的静态初值就是 "recovery"（init_array 0x4bfec 把全局 0x7d1f8
+    # 写成短串 "recovery"，InitFatalReboot 0x4beb8 正是把它传给 RebootSystem）。
+    # RebootSystem 全 .text 只有两个调用者：DoReboot（不 fork）和 InitFatalReboot（先 fork()）。
+    # 所以只要看 pid1 在重启前有没有 fork 过，就能分清是 fatal 路径还是 powerctl 路径。
+    # 同时 K5DBG3 的 RESTART2 分支会 dump 用户态 lr/pc/sp/栈字，便于直接看到调用者返回地址
+    # （DoReboot 0x4a056/InitFatalReboot 0x4bec2、0x4bf1a 的返回地址）一起交叉验证。
+    applied6 = []
+    p7 = kdir / "kernel" / "fork.c"
+    if p7.is_file():
+        s7 = p7.read_text(encoding="utf-8", errors="replace")
+        s7 = rep(
+            s7,
+            "\tlong nr;\n"
+            "\tunsigned long long start, end, dur;\n"
+            "\n"
+            "\tstart = sched_clock();\n",
+            "\tlong nr;\n"
+            "\tunsigned long long start, end, dur;\n"
+            "\n"
+            "\tif (current->pid == 1)\n"
+            "\t\tprintk(KERN_EMERG \"K5DBG5: pid1 _do_fork flags=%lx\\n\", clone_flags);\n"
+            "\n"
+            "\tstart = sched_clock();\n",
+            "kernel/fork.c _do_fork 入口",
+            applied6,
+        )
+        p7.write_text(s7, encoding="utf-8")
+    else:
+        print("[dbg] !! 没有 kernel/fork.c:", p7)
+
+    total = len(applied) + len(applied2) + len(applied3) + len(applied4) + len(applied5) + len(applied6)
+    print(f"[dbg] 本次打了 {len(applied)}+{len(applied2)}+{len(applied3)}+{len(applied4)}+{len(applied5)}+{len(applied6)} 个标记"
           f"（init/main.c + arm/mm/init.c + mm/page_alloc.c + kernel/reboot.c"
-          f" + kernel/signal.c + arm/mm/fault.c）")
-    if len(applied) < 6 or not applied2 or not applied3 or len(applied4) < 3 or len(applied5) < 2:
+          f" + kernel/signal.c + arm/mm/fault.c + kernel/fork.c）")
+    if len(applied) < 6 or not applied2 or not applied3 or len(applied4) < 5 or len(applied5) < 2 or not applied6:
         print("[dbg] !! 标记不全，源码版本可能不对，宁可不编也别产出误导的日志")
         return 1
     return 0
