@@ -428,6 +428,44 @@ def main():
             "kernel/signal.c tgkill K5DBG6",
             applied5,
         )
+        # 实测 K5DBG6 在 tgkill 没命中：bionic abort() 用的是
+        #   svc 0x16b (__NR_rt_tgsigqueueinfo=363) 带 siginfo 发给 pid1 自己
+        # （反汇编 a10 libc.so abort @0x5ec5e：movw r7,#0x16b; svc #0）。
+        # 所以同样的栈扫描要挂在 rt_tgsigqueueinfo 入口。
+        s5 = rep(
+            s5,
+            "SYSCALL_DEFINE4(rt_tgsigqueueinfo, pid_t, tgid, pid_t, pid, int, sig,\n"
+            "\t\tsiginfo_t __user *, uinfo)\n"
+            "{\n"
+            "\tsiginfo_t info;\n"
+            "\n"
+            "\tif (copy_from_user(&info, uinfo, sizeof(siginfo_t)))\n",
+            "SYSCALL_DEFINE4(rt_tgsigqueueinfo, pid_t, tgid, pid_t, pid, int, sig,\n"
+            "\t\tsiginfo_t __user *, uinfo)\n"
+            "{\n"
+            "\tsiginfo_t info;\n"
+            "\n"
+            "\tif (tgid == 1 && sig == SIGABRT && current->mm) {\n"
+            "\t\tstruct pt_regs *uregs = current_pt_regs();\n"
+            "\t\tunsigned long base = (unsigned long)current->mm->start_code;\n"
+            "\t\tunsigned long stk[320];\n"
+            "\t\tint si;\n"
+            "\t\tpr_emerg(\"K5DBG6: rt_tgsigqueueinfo pid1 sig=%d lr=%08lx pc=%08lx sp=%08lx base=%08lx\\n\",\n"
+            "\t\t\t sig, uregs->ARM_lr, uregs->ARM_pc, uregs->ARM_sp, base);\n"
+            "\t\tif (copy_from_user(stk, (void __user *)uregs->ARM_sp, sizeof(stk)) == 0) {\n"
+            "\t\t\tfor (si = 0; si < 320; si++)\n"
+            "\t\t\t\tif (stk[si] >= base + 0x16000 && stk[si] < base + 0x7a000)\n"
+            "\t\t\t\t\tpr_emerg(\"K5DBG6: stk+%03d %08lx\\n\", si, stk[si]);\n"
+            "\t\t\tpr_emerg(\"K5DBG6: stk scan done\\n\");\n"
+            "\t\t} else {\n"
+            "\t\t\tpr_emerg(\"K5DBG6: stack copy_from_user failed\\n\");\n"
+            "\t\t}\n"
+            "\t}\n"
+            "\n"
+            "\tif (copy_from_user(&info, uinfo, sizeof(siginfo_t)))\n",
+            "kernel/signal.c rt_tgsigqueueinfo K5DBG6",
+            applied5,
+        )
         p5.write_text(s5, encoding="utf-8")
     else:
         print("[dbg] !! 没有 kernel/signal.c:", p5)
