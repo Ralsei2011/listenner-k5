@@ -375,6 +375,22 @@ void _start(void)
 		 (long)(MS_REMOUNT | MS_RDONLY), (long)"");
 	hexline("[k5fs] /vendor remount ro err=", (u32)(r < 0 ? -r : 0));
 
+	/* ---- 2.6 /apex ----
+	 * 2026-12-20 实锤：A10 second-stage init 在 StartPropertyService 之后调用
+	 *   SetupMountNamespaces() —— mount_namespace.cpp 里第一步 MakeShared("/",true)，
+	 *   第二步 MakePrivate("/apex") = mount(NULL, "/apex", NULL, MS_PRIVATE, NULL)。
+	 * 内核 do_change_type() 要求目标必须是挂载点根（dentry == mnt_root），
+	 * 而我们的 ramdisk rootfs 连 /apex 目录都没有 → 返回 false →
+	 *   PLOG(FATAL) << "SetupMountNamespaces failed"  (init.cpp:765)
+	 *   → InitAborter → InitFatalReboot → reboot(RESTART2,"recovery") 死循环。
+	 * 证据：K5DBG3 栈返回地址 0x365eb（base 0x7f5bc000）= init.cpp:765 的
+	 *   FATAL 块；K5DBG5 里 fork flags=3d0f00（PropertyServiceThread）后
+	 *   1.9ms 紧接 flags=1200011（InitFatalReboot）。
+	 * 真机 first-stage init 也会把 /apex 挂成 tmpfs 挂载点，这里照做。 */
+	mkdir_("/apex");
+	r = do_mount("tmpfs", "/apex", "tmpfs", 0);
+	hexline("[k5fs] /apex tmpfs err=", (u32)(r < 0 ? -r : 0));
+
 	/* ---- 3. 交给 A10 的 init ---- */
 	say("[k5fs] exec /system/bin/init selinux_setup\n");
 
