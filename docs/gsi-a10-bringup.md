@@ -599,6 +599,70 @@ oops 寄存器 `r8=fee1dead` → 都是 `LINUX_REBOOT_CMD_RESTART2` 且**带 tar
 
 取数要点：`Battery is not exist` 出现即电池未识别；只有日志出现 `Battery is not exist` 0 次且走到
 `Failed to umount /debug_ramdisk` 后才谈 K5DBG3/K5DBG4。
+
+### 3.16 K5DBG5 实锤：反复重启是 init 里 LOG(FATAL) → InitFatalReboot：“recovery” 重启循环（2026-12-20 15:20–15:45）
+
+15:19 查日志发现：之前 14MB 的 `uart_921600_261220_k5dbg.log` 累计 **52 次启动**，每次都在
+`Failed to umount /debug_ramdisk` 后 40ms 左右走到内核 `SyS_reboot`：
+
+```
+K5DBG3: reboot(2) pid=1 comm=init magic1=fee1dead magic2=28121969 cmd=a1b2c3d4 arg=...
+K5DBG3: RESTART2 target=[recovery]     ×52，target 全部是 recovery
+```
+
+K5DBG4 钩子（送给 pid1 的致命信号、用户态 fault PC/LR/SP）**一次都没触发** →
+不是 SIGSEGV/SIGABRT 之类的崩溃信号，init 是自己同步调用 `RebootSystem()` 的。
+
+补上 K5DBG5（`_do_fork` 里 `current->pid==1` 打印 clone flags）和 K5DBG3 栈转储后重新构建
+（`7adcf05` 前的 `40b3b13` 内核，sha256 `8b5e1cd3…`），15:25 抓到 4 次完整启动
+（`_dev/uart_921600_261220_k5dbg3.log`，每轮几乎相同）：
+
+```
+init: Failed to umount /debug_ramdisk                    (6.162)
+K5DBG5: pid1 _do_fork flags=3d0f00                        (6.164)  ← pthread_create：
+                                                                    CLONE_VM|FS|FILES|SIGHAND|THREAD|SYSVSEM|SETTLS|
+                                                                    PARENT_SETTID|CHILD_CLEARTID = std::thread
+K5DBG5: pid1 _do_fork flags=1200011                       (6.166)  ← bionic fork()：SIGCHLD|PARENT?|CHILD_SETTID|CHILD_CLEARTID
+K5DBG3: reboot(2) ... cmd=a1b2c3d4                        (6.204)
+K5DBG3: RESTART2 target=[recovery]
+K5DBG3: lr=… pc=… base=…  stk[15]=init 0x4bec7、stk[33]=init 0x6b0f3
+```
+
+判读：
+- `flags=3d0f00` 是 `std::thread`，对应 `StartPropertyService()` 末尾的
+  `std::thread{PropertyServiceThread}.detach()` —— 说明 **StartPropertyService 已经走到最后**，
+  property_init / property_load_boot_defaults / umount / vendor_overlay / socketpair /
+  CreateSocket / listen 都成功了（否则前面就有 PLOG(FATAL) 或日志）；
+- 1.9ms 后的 `flags=1200011` 是普通 `fork()`，栈里同时出现
+  **0x4bec7 = InitFatalReboot 内 `bl RebootSystem` 的返回地址**和
+  **0x6b0f3 = InitAborter 内 `bl InitFatalReboot` 的返回地址**，说明这次 fork 就是
+  `InitFatalReboot()` 开头的 fork，即调用链确定是：
+  `init 某处 LOG(FATAL)` → libbase `LogMessage::~LogMessage` → `Aborter()(msg)`
+  → `InitAborter`（`getpid()==1`）→ `InitFatalReboot()` → fork（子进程 sleep 5s 不用管）
+  → 父进程 Backtrace → `RebootSystem(RESTART2, init_fatal_reboot_target="recovery")`
+  → `reboot(2)` → 内核 `kernel_restart`；
+- `init_fatal_reboot_target` 在该 Lineage 17.1 init 里静态初值就是 "recovery"（.init_array 把全局
+  0x7d1f8 写成短串 recovery），cmdline 没设 `androidboot.init_fatal_reboot_target`，所以和 K5DBG3 的
+  `target=[recovery]` 完全吻合；
+- **为什么日志看不到 FATAL 文案/回溯帧**：与 195541 不同，本轮 4 次启动里 `Failed to umount` 之后到
+  `K5DBG5` 之间串口没有任何 init 行，`Reboot ending, jumping to kernel` 也没有（RebootSystem 只在
+  GetMinimumLogSeverity()<=INFO 才打）；成因还没钉死（FATAL 文案、Backtrace 帧、Reboot ending 全静默），
+  因此改用栈转储直接找调用点；
+- 为什么是“反复重启”而不是关机：`RESTART2 target=recovery` 对 MTK LK 只是普通重启（不会切 recovery 槽），
+  LK 每次照旧加载 boot 分区同一个内核 → init 每次在同一处 LOG(FATAL) → 无限重启循环；
+- 致命点在 `StartPropertyService` 返回之后约 1.9ms 内，最可能是紧随其后的
+  `epoll.RegisterHandler(property_fd, HandlePropertyFd)` 失败（`LOG(FATAL) << "Could not register epoll handler..."`）
+  或 `MountHandler mount_handler(&epoll)`（fopen("/proc/mounts") 或 RegisterHandler 失败）。待下一轮
+  栈扫描（`K5DBG3: stk+NNN` 只打印落回 init 代码段 [base, base+0x90000) 的 320 字栈槽）拿到
+  SecondStageMain 里的返回地址即可对到精确分支。对应内核 `boot-7adcf05.img`（sha256
+  `b5668bc91eae1285283c648e1888b094b35fc8d62150a1a03aa17baf492f96c9`，7002112B）已刷入 boot 分区；
+  刷完设备重启回 preloader 停在 `No Battery / [0xE]=0x1005`（电池没在位），等装电池后开机，
+  后台 `cap_stack.py` 已在抓 `_dev/uart_921600_261220_stack.log`。
+
+顺带结论（用户问“电脑一插上机器就无法开机”）：插电脑 USB 时电充不进去（fastboot 27 分钟 0 进展），
+而且电池不在位/LK 欠压门槛会直接停在 `No Battery / Wait for BAT insert` 或 `low battery charging mode`，
+所以看起来就是“插电脑开不了机”；电池在位、电量 >3.45V 时才会放行内核。
+
 ---
 
 ## 4. 刷机踩的坑
