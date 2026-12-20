@@ -393,7 +393,8 @@ def main():
             "#include <linux/sched.h>\n"
             "#include <linux/mm.h>\n"
             "#include <asm/ptrace.h>\n"
-            "#include <linux/fs.h>\n",
+            "#include <linux/fs.h>\n"
+            "#include <linux/dcache.h>\n",
             "kernel/signal.c includes(mm/ptrace)",
             applied5,
         )
@@ -455,6 +456,19 @@ def main():
             "\t\tint si;\n"
             "\t\tpr_emerg(\"K5DBG6: rt_tgsigqueueinfo pid1 sig=%d lr=%08lx pc=%08lx sp=%08lx base=%08lx\\n\",\n"
             "\t\t\t sig, uregs->ARM_lr, uregs->ARM_pc, uregs->ARM_sp, base);\n"
+            "\t\tif (current->mm) {\n"
+            "\t\t\tstruct vm_area_struct *vm;\n"
+            "\t\t\tfor (vm = current->mm->mmap; vm; vm = vm->vm_next) {\n"
+            "\t\t\t\tif (vm->vm_file && vm->vm_start >= 0xb0000000UL &&\n"
+            "\t\t\t\t    vm->vm_start < 0xc0000000UL) {\n"
+            "\t\t\t\t\tstruct dentry *de = vm->vm_file->f_path.dentry;\n"
+            "\t\t\t\t\tpr_emerg(\"K5DBG7: vma %08lx-%08lx off=%08lx %s\\n\",\n"
+            "\t\t\t\t\t\t(unsigned long)vm->vm_start, (unsigned long)vm->vm_end,\n"
+            "\t\t\t\t\t\t(unsigned long)vm->vm_pgoff << PAGE_SHIFT,\n"
+            "\t\t\t\t\t\t(de && de->d_name.name) ? (const char *)de->d_name.name : \"?\");\n"
+            "\t\t\t\t}\n"
+            "\t\t\t}\n"
+            "\t\t}\n"
             "\t\tif (copy_from_user(stk, (void __user *)uregs->ARM_sp, sizeof(stk)) == 0) {\n"
             "\t\t\tfor (si = 0; si < 512; si++) {\n"
             "\t\t\t\tif (stk[si] >= base + 0x16000 && stk[si] < base + 0x7a000)\n"
