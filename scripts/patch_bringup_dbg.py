@@ -382,6 +382,52 @@ def main():
             "kernel/signal.c __send_signal 入口",
             applied5,
         )
+        # K5DBG6：abort()（SIGABRT）不是 libbase LOG(FATAL) 的 InitAborter 路径，
+        # 是 raw abort()/assert/std::terminate → raise(SIGABRT) → bionic tgkill(1,1,6)。
+        # 在 syscall 入口 context 安全地读 pid1 用户栈，把落在 init .text
+        # [base+0x16000, base+0x7a000) 的返回地址打出来（排除数据段噪声）。
+        s5 = rep(
+            s5,
+            "#include <linux/sched.h>\n"
+            "#include <linux/fs.h>\n",
+            "#include <linux/sched.h>\n"
+            "#include <linux/mm.h>\n"
+            "#include <asm/ptrace.h>\n"
+            "#include <linux/fs.h>\n",
+            "kernel/signal.c includes(mm/ptrace)",
+            applied5,
+        )
+        s5 = rep(
+            s5,
+            "SYSCALL_DEFINE3(tgkill, pid_t, tgid, pid_t, pid, int, sig)\n"
+            "{\n"
+            "\t/* This is only valid for single tasks */\n"
+            "\tif (pid <= 0 || tgid <= 0)\n"
+            "\t\treturn -EINVAL;\n",
+            "SYSCALL_DEFINE3(tgkill, pid_t, tgid, pid_t, pid, int, sig)\n"
+            "{\n"
+            "\tif (tgid == 1 && sig == SIGABRT && current->mm) {\n"
+            "\t\tstruct pt_regs *uregs = current_pt_regs();\n"
+            "\t\tunsigned long base = (unsigned long)current->mm->start_code;\n"
+            "\t\tunsigned long stk[320];\n"
+            "\t\tint si;\n"
+            "\t\tpr_emerg(\"K5DBG6: tgkill pid1 sig=%d lr=%08lx pc=%08lx sp=%08lx base=%08lx\\n\",\n"
+            "\t\t\t sig, uregs->ARM_lr, uregs->ARM_pc, uregs->ARM_sp, base);\n"
+            "\t\tif (copy_from_user(stk, (void __user *)uregs->ARM_sp, sizeof(stk)) == 0) {\n"
+            "\t\t\tfor (si = 0; si < 320; si++)\n"
+            "\t\t\t\tif (stk[si] >= base + 0x16000 && stk[si] < base + 0x7a000)\n"
+            "\t\t\t\t\tpr_emerg(\"K5DBG6: stk+%03d %08lx\\n\", si, stk[si]);\n"
+            "\t\t\tpr_emerg(\"K5DBG6: stk scan done\\n\");\n"
+            "\t\t} else {\n"
+            "\t\t\tpr_emerg(\"K5DBG6: stack copy_from_user failed\\n\");\n"
+            "\t\t}\n"
+            "\t}\n"
+            "\t/* This is only valid for single tasks */\n"
+            "\tif (pid <= 0 || tgid <= 0)\n"
+            "\t\treturn -EINVAL;\n",
+            "kernel/signal.c tgkill K5DBG6",
+            applied5,
+        )
         p5.write_text(s5, encoding="utf-8")
     else:
         print("[dbg] !! 没有 kernel/signal.c:", p5)
