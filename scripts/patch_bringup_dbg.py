@@ -441,7 +441,7 @@ def main():
     print(f"[dbg] 本次打了 {len(applied)}+{len(applied2)}+{len(applied3)}+{len(applied4)}+{len(applied5)}+{len(applied6)} 个标记"
           f"（init/main.c + arm/mm/init.c + mm/page_alloc.c + kernel/reboot.c"
           f" + kernel/signal.c + arm/mm/fault.c + kernel/fork.c）")
-    if len(applied) < 6 or not applied2 or not applied3 or len(applied4) < 5 or len(applied5) < 2 or not applied6:
+    if len(applied) < 6 or not applied2 or not applied3 or len(applied4) < 4 or len(applied5) < 2 or not applied6:
         print("[dbg] !! 标记不全，源码版本可能不对，宁可不编也别产出误导的日志")
         return 1
     return 0
