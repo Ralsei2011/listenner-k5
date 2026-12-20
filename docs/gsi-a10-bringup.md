@@ -665,6 +665,56 @@ K5DBG3: lr=… pc=… base=…  stk[15]=init 0x4bec7、stk[33]=init 0x6b0f3
 
 ---
 
+### 3.17 栈扫描实锤根因：`SetupMountNamespaces()` 失败（`/apex` 不是挂载点）→ `PLOG(FATAL)` 死循环（2026-12-20 15:47–15:55）
+
+电池装回后开机，`_dev/uart_921600_261220_stack.log`（2.8MB）抓到带 320 字栈扫描的完整启动：
+
+```
+K5DBG3: lr=7f607d5f pc=b62db118 sp=bee85b00 base=7f5bc000
+K5DBG3: stk+015 7f607ec7   → init+0x4bec7  InitFatalReboot 内 bl RebootSystem 返回点
+K5DBG3: stk+033 7f6270f3   → init+0x6b0f3  InitAborter 内 bl InitFatalReboot 返回点
+K5DBG3: stk+053 7f5f25eb   → init+0x365eb  SecondStageMain 里 FATAL 块（LogMessageD1Ev 返回点）
+K5DBG3: stk+073 7f5d2001   → init+0x16001  _start
+```
+
+用 `_dev/dis_init.py` 反汇编 `init+0x365a8..0x365ec`：
+- 块首 0x365ae 调 `__errno`（PLOG）、0x365d2 `LogMessageCtor(severity=6=FATAL, line=0x2fd=765)`、
+  随后 `operator<<` 的字符串是 **`"SetupMountNamespaces failed"`**（27 字节，0xb599），
+  再 `LogMessageD1Ev`（0x365e6）→ 返回地址 0x365eb 正好是栈里的 stk+053；
+- 查 `init.cpp:748-766`（/tmp/a10_init.cpp）：`StartPropertyService(&property_fd)` 后的顺序是
+  `epoll.RegisterHandler(property_fd, HandlePropertyFd)`（若失败是另一条 `"Could not register epoll handler for property fd: "`，行 755，**没走这里**）
+  → `MountHandler mount_handler(&epoll)`（fopen("/proc/mounts") 失败是另一条，**也没走这里**）
+  → `if (!SetupMountNamespaces()) PLOG(FATAL) << "SetupMountNamespaces failed";`
+- 全 text 线性扫 `bl 0x3bef8` 找到唯一调用点 0x353a2：`bl SetupMountNamespaces; cbnz r0, +; ... ble.w 0x365b2`
+  （失败才进 0x365ae 这个 FATAL 块）——完全对上。
+
+`SetupMountNamespaces()`（mount_namespace.cpp）失败条件只有三处：
+1. `MakeShared("/", true)`：`mount(NULL, "/", NULL, MS_SHARED|MS_REC, NULL)` 失败；
+2. `MakePrivate("/apex")`：`mount(NULL, "/apex", NULL, MS_PRIVATE, NULL)` 失败；
+3. `IsApexUpdatable()` 为真时 `unshare/setns` 失败（本机属性缺省 false，走不到）。
+
+内核 `do_change_type()` 要求 **目标路径必须是挂载点根**（`path->dentry == path->mnt->mnt_root`，
+否则 `-EINVAL`；目录不存在则 `-ENOENT`）。而我们的 rootfs 是自写 first-stage 跑的 ramdisk 根：
+`kernel/gsi/first_stage.c` 里 mkdir 了 /dev /proc /sys /data /cache /mnt /odm /product /system /vendor……
+**唯独没有 /apex**，更不是挂载点 → `MakePrivate("/apex")` 必失败 → `SetupMountNamespaces()` 返回 false
+→ `PLOG(FATAL)` → `InitFatalReboot` → `reboot("recovery")` → LK 不切槽 → **无限重启**。
+（真机 Q first-stage init 会把 /apex 挂成 tmpfs 挂载点，我们漏了这一步。）
+
+**修复**（`kernel/gsi/first_stage.c`，在 exec /system/bin/init 之前）：
+```c
+mkdir_("/apex");
+r = do_mount("tmpfs", "/apex", "tmpfs", 0);
+hexline("[k5fs] /apex tmpfs err=", (u32)(r < 0 ? -r : 0));
+```
+`MakeShared("/", true)` 随后递归把 / 下所有挂载设 shared，再 `MakePrivate("/apex")` 把 /apex 设私有，
+与 A10 mount_namespace 设计一致。
+
+顺带修正 3.16 的两个猜测：不是 RegisterHandler 失败，也不是 MountHandler/fopen("/proc/mounts") 失败，
+两者都在实锤的 FATAL 之前且都过了；`PLOG(FATAL)` 变成 `LOG(FATAL)` 级别 6（本 libbase 的 FATAL=6）。
+K5DBG 系列内核插桩暂留，等 A10 完全起来后再清掉。
+
+---
+
 ## 4. 刷机踩的坑
 
 | 现象 | 原因 | 做法 |
