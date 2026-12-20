@@ -578,6 +578,27 @@ oops 寄存器 `r8=fee1dead` → 都是 `LINUX_REBOOT_CMD_RESTART2` 且**带 tar
 结论：电池老化/电量耗尽，VBAT 卡在 3.3~3.45V 临界线（CLV=3.45V）以下；需更换电池或用外置充电器
 把电池充起来。LK 低电充电模式本身只会在 3300↔3450mV 间充放，靠它很难自行越线。
 
+
+### 3.15 电池装上后：LK 放行但内核 4.5s 报 Battery is not exist 关机（2026-12-20 14:49）
+
+14:47 设备出现在 fastboot，后台看守刷入 `_dev/flash/boot-c517353.img`（K5DBG3+K5DBG4）成功；
+14:49 那次启动的串口日志（`_dev/uart_921600_261220_k5dbg.log`）显示：
+
+- LK：`check VBAT=3646 mV with 3450 mV` 放行 → `lk boot mode = 0`、`lk boot reason = 2sec_reboot` →
+  `jump to linux kernel 32Bit`，内核 4.9.117+ 正常起来；
+- first stage init（`[k5fs]`）挂 system、写 sepolicy、`init: Compiling SELinux policy` 拉起 `secilc`，
+  但 **4.568s** 时 `mtk charger_hv_` 线程报
+  `[BATTERY] Battery is not exist, power off FAN5405 and system (3)` → `charging_set_power_off` →
+  `kernel_power_off` → `device_shutdown` → `lm3642_init` 空指针 oops（`c07381e0`）→ `exception reboot`；
+- 已打印的内核时间线只到 4.5s，**没有到 second stage init**（无 `Failed to umount`，也没有 K5DBG3/K5DBG4 输出）；
+- 复位后 preloader 停在 `[PART] load lk ... No Battery / [0xE]=0x1005 / [PLF]Wait for BAT insert` 循环 130+ 次。
+
+对比 12-19 旧日志（`uart_921600_261219_220826.log`，电池在位）：`Battery is not exist` 0 次，
+`check VBAT=3555 mV with 3300 mV, start charging...`，能跑到 6.1s 的 second stage。
+→ 现在的电池没被内核充电驱动识别（接触不良/保护板断开或老化）；LK 的 VBAT 只是 PMIC 端电压，不能证明电池在位。
+
+取数要点：`Battery is not exist` 出现即电池未识别；只有日志出现 `Battery is not exist` 0 次且走到
+`Failed to umount /debug_ramdisk` 后才谈 K5DBG3/K5DBG4。
 ---
 
 ## 4. 刷机踩的坑
